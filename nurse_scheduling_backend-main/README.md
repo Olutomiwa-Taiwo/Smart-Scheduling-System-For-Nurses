@@ -1,3 +1,7 @@
+## Backend — Smart Scheduling System for Nurses
+
+This Go backend is the server-side component of my independently developed full-stack nurse scheduling application. It provides the REST API, authentication, data persistence, nurse and request management, shift operations, and automated scheduling services.
+
 ## Every day the scheduler will check which patient requests have shift date as present day, and then assign a nurse that is available and has required skills.
 
 ## steps:
