@@ -1,8 +1,32 @@
+/**
+ * API data service for the nurse scheduling application.
+ *
+ * Responsibilities:
+ * - Send authenticated HTTP requests to the backend.
+ * - Normalize backend records for frontend consumption.
+ * - Manage the current user's session information.
+ * - Expose focused methods for nurse, request, and shift operations.
+ *
+ * The API base URL can be overridden with REACT_APP_API_BASE_URL.
+ */
+
 const BASE_URL =
   process.env.REACT_APP_API_BASE_URL?.trim() || "/api";
 
+/**
+ * Sends an HTTP request to the application API.
+ *
+ * The stored session token is attached as a Bearer token when available.
+ * Non-success responses are converted into descriptive JavaScript errors.
+ *
+ * @param {string} path - API endpoint path, such as "/nurses".
+ * @param {Object} options - Fetch options such as method and body.
+ * @returns {Promise<any>} Parsed JSON response, or null for HTTP 204.
+ * @throws {Error} When the server returns a non-success status.
+ */
 async function apiFetch(path, options = {}) {
   const token = sessionStorage.getItem("token");
+
   const response = await fetch(`${BASE_URL}${path}`, {
     headers: {
       "Content-Type": "application/json",
@@ -17,10 +41,23 @@ async function apiFetch(path, options = {}) {
     throw new Error(`API Error [${response.status}] ${path}: ${errorText}`);
   }
 
-  if (response.status === 204) return null;
+  // DELETE endpoints may return 204 No Content instead of a JSON body.
+  if (response.status === 204) {
+    return null;
+  }
+
   return response.json();
 }
 
+/**
+ * Converts a backend nurse record into the user shape expected by the UI.
+ *
+ * Supports both uppercase database IDs (ID) and lowercase IDs (id), since
+ * API responses may use either representation.
+ *
+ * @param {Object} nurse - Nurse record returned by the backend.
+ * @returns {Object} Normalized nurse user object.
+ */
 function nurseToUser(nurse) {
   return {
     id: String(nurse.ID ?? nurse.id),
@@ -33,53 +70,47 @@ function nurseToUser(nurse) {
   };
 }
 
-// function requestToTask(req) {
-//   const shiftDate = req.shift_date ? new Date(req.shift_date) : null;
-//   const timeStr = shiftDate
-//     ? shiftDate.toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" })
-//     : "TBD";
-
-//   const skills = Array.isArray(req.required_skills)
-//     ? req.required_skills.join(", ")
-//     : req.required_skills ?? "";
-
-//   const completed =
-//     req.completed ??
-//     (typeof req.status === "string" ? req.status.toUpperCase() === "COMPLETED" : false);
-
-//   return {
-//     id: String(req.ID ?? req.id),
-//     time: timeStr,
-//     task: `${skills} — ${req.duration ?? "?"}h shift`,
-//     completed,
-//     status: req.status ?? (completed ? "COMPLETED" : "PENDING"),
-
-//     patientId: String(req.patient_id),
-//     patientName: `${req.patient_first_name ?? ""} ${req.patient_last_name ?? ""}`.trim() || "Unassigned",
-//     shiftDate: req.shift_date,
-//     duration: req.duration,
-//     requiredSkills: req.required_skills,
-//     _raw: req,
-//   };
-// }
-
-function requestToClient(req) {
+/**
+ * Converts a backend patient request into the client shape used by the UI.
+ *
+ * @param {Object} request - Patient request returned by the backend.
+ * @returns {Object} Normalized client object.
+ */
+function requestToClient(request) {
   return {
-    id: req.ID,
-    p_id: req.patient_id,
+    id: request.ID,
+    p_id: request.patient_id,
     name:
-      `${req.patient_first_name ?? ""} ${req.patient_last_name ?? ""}`.trim() ||
-      `Patient ${req.patient_id}`,
-    status: req.status,
+      `${request.patient_first_name ?? ""} ${request.patient_last_name ?? ""}`.trim() ||
+      `Patient ${request.patient_id}`,
+    status: request.status,
     role: "client",
-    condition: Array.isArray(req.required_skills)
-      ? req.required_skills.join(", ")
-      : (req.required_skills ?? ""),
-    _raw: req,
+    condition: Array.isArray(request.required_skills)
+      ? request.required_skills.join(", ")
+      : (request.required_skills ?? ""),
+    _raw: request,
   };
 }
 
+/**
+ * Provides the frontend with a single interface for backend data operations.
+ *
+ * Methods intentionally return the shapes expected by the existing pages.
+ * Login and nurse-client lookup preserve the application's existing
+ * fallback behavior when optional profile lookups fail.
+ */
 class ApiDataService {
+  /**
+   * Authenticates a user and stores the returned session information.
+   *
+   * The backend token payload is decoded to obtain the user's role and email.
+   * For nurses, the service also attempts to resolve the matching nurse
+   * profile so the UI can use the nurse's application record.
+   *
+   * @param {string} email - User's login email.
+   * @param {string} password - User's password.
+   * @returns {Promise<Object|null>} User profile, or null if login fails.
+   */
   async login(email, password) {
     try {
       const data = await apiFetch("/auth/login", {
@@ -88,7 +119,9 @@ class ApiDataService {
       });
 
       const token = data.token ?? data.access_token ?? data.jwt;
-      if (!token) throw new Error("No token in login response");
+      if (!token) {
+        throw new Error("No token in login response");
+      }
 
       sessionStorage.setItem("token", token);
 
@@ -96,6 +129,7 @@ class ApiDataService {
       const payload = JSON.parse(
         atob(payloadB64.replace(/-/g, "+").replace(/_/g, "/")),
       );
+
       const role = payload.role ?? "nurse";
       const userEmail = payload.email ?? email;
 
@@ -111,9 +145,10 @@ class ApiDataService {
           const nurses = await apiFetch("/nurses");
           const matched =
             nurses.find(
-              (n) =>
-                n.email === userEmail ||
-                n.name?.toLowerCase() === userEmail.split("@")[0].toLowerCase(),
+              (nurse) =>
+                nurse.email === userEmail ||
+                nurse.name?.toLowerCase() ===
+                  userEmail.split("@")[0].toLowerCase(),
             ) ?? nurses[0];
 
           if (matched) {
@@ -121,6 +156,8 @@ class ApiDataService {
             user = { ...nurseUser, email: userEmail, role };
           }
         } catch (err) {
+          // A successful login remains usable if the optional nurse-profile
+          // lookup fails; retain the identity information from the token.
           console.warn("Could not resolve nurse record after login:", err);
           user.id = String(payload.sub ?? payload.id ?? "nurse-unknown");
         }
@@ -134,22 +171,42 @@ class ApiDataService {
     }
   }
 
+  /**
+   * Stores an authentication token in the current browser session.
+   *
+   * @param {string} token - Token returned by the authentication endpoint.
+   */
   setToken(token) {
     sessionStorage.setItem("token", token);
   }
 
+  /**
+   * Clears the stored user profile and authentication token.
+   */
   logout() {
     sessionStorage.removeItem("current_user");
     sessionStorage.removeItem("token");
   }
 
+  /**
+   * Returns the user profile stored for the current browser session.
+   *
+   * @returns {Object|null} Parsed user profile, or null when none is stored.
+   */
   getCurrentUser() {
     return JSON.parse(sessionStorage.getItem("current_user"));
   }
 
+  /**
+   * Retrieves nurses and their assigned patient request IDs.
+   *
+   * @returns {Promise<Array<Object>>} Normalized nurse records.
+   */
   async getUsers() {
-    const nurses = await apiFetch("/nurses");
-    const scheduledRequests = await apiFetch("/shifts");
+    const [nurses, scheduledRequests] = await Promise.all([
+      apiFetch("/nurses"),
+      apiFetch("/shifts"),
+    ]);
 
     return nurses.map((nurse) => {
       const assignedPatients = scheduledRequests
@@ -158,59 +215,53 @@ class ApiDataService {
 
       return {
         ...nurseToUser(nurse),
-        assignedPatients: assignedPatients,
+        assignedPatients,
       };
     });
   }
 
+  /**
+   * Retrieves users for a supported application role.
+   *
+   * Nurse users are built from nurse and shift records. Client users are
+   * derived from patient requests and deduplicated by patient ID.
+   *
+   * @param {string} role - Requested role ("nurse" or "client").
+   * @returns {Promise<Array<Object>>} Users matching the requested role.
+   */
   async getUsersByRole(role) {
     if (role === "nurse") {
       return this.getUsers();
     }
+
     if (role === "client") {
       const requests = await apiFetch("/requests");
       const seen = new Set();
+
       return requests
-        .filter((r) => {
-          if (!r.patient_id || seen.has(r.patient_id)) return false;
-          seen.add(r.patient_id);
+        .filter((request) => {
+          if (!request.patient_id || seen.has(request.patient_id)) {
+            return false;
+          }
+
+          seen.add(request.patient_id);
           return true;
         })
         .map(requestToClient);
     }
+
     return [];
   }
 
-  //   async getScheduleForClient(clientId) {
-  //     const requests = await apiFetch("/requests");
-  //     const numericId = String(clientId).replace("patient-", "");
-  //     return requests
-  //       .filter((r) => String(r.patient_id) === numericId)
-  //       .map(requestToTask);
-  //   }
-
-  //   async toggleScheduleItem(clientId, itemId) {
-  //     const requests = await apiFetch("/requests");
-  //     // Backend uses uppercase ID
-  //     const req = requests.find(
-  //       (r) => String(r.ID ?? r.id) === String(itemId),
-  //     );
-  //     if (!req) throw new Error(`Request ${itemId} not found`);
-
-  //     const currentlyCompleted =
-  //       typeof req.status === "string"
-  //         ? req.status.toUpperCase() === "COMPLETED"
-  //         : req.completed ?? false;
-
-  //     const newStatus = currentlyCompleted ? "PENDING" : "COMPLETED";
-
-  //     const updated = await apiFetch(`/requests/${itemId}`, {
-  //       method: "PATCH",
-  //       body: JSON.stringify({ status: newStatus }),
-  //     });
-  //     return requestToTask(updated);
-  //   }
-
+  /**
+   * Retrieves the patient requests assigned to a specific nurse.
+   *
+   * Nurse identity can be resolved by ID, name, or email. The three backend
+   * collections are fetched concurrently to reduce total waiting time.
+   *
+   * @param {Object} nurseIdentity - Available nurse identity fields.
+   * @returns {Promise<Array<Object>>} Assigned patient records.
+   */
   async getClientsForNurse(nurseIdentity) {
     try {
       const [scheduledShifts, nurses, requests] = await Promise.all([
@@ -226,22 +277,27 @@ class ApiDataService {
           .join(" ")
           .trim();
 
-      const nurseRecord = nurses.find((n) => {
-        const nurseId = String(n.ID ?? n.id);
+      const nurseRecord = nurses.find((nurse) => {
+        const nurseId = String(nurse.ID ?? nurse.id);
         const inputId = String(nurseIdentity?.id ?? "");
+
         const byId = inputId && nurseId === inputId;
         const byName =
           fullName &&
-          String(n.name || "").toLowerCase() === fullName.toLowerCase();
+          String(nurse.name || "").toLowerCase() === fullName.toLowerCase();
         const byEmail =
           nurseIdentity?.email &&
-          String(n.email || "").toLowerCase() ===
+          String(nurse.email || "").toLowerCase() ===
             String(nurseIdentity.email).toLowerCase();
+
         return byId || byName || byEmail;
       });
 
       if (!nurseRecord) {
-        console.warn("getClientsForNurse: nurse record not found", nurseIdentity);
+        console.warn(
+          "getClientsForNurse: nurse record not found",
+          nurseIdentity,
+        );
         return [];
       }
 
@@ -253,7 +309,9 @@ class ApiDataService {
       );
 
       return requests
-        .filter((request) => assignedRequestIds.has(String(request.ID ?? request.id)))
+        .filter((request) =>
+          assignedRequestIds.has(String(request.ID ?? request.id)),
+        )
         .map(requestToClient);
     } catch (err) {
       console.error("getClientsForNurse error:", err);
@@ -261,6 +319,7 @@ class ApiDataService {
     }
   }
 
+  /** Creates a nurse record. */
   async createNurse(nurse) {
     return apiFetch("/nurses", {
       method: "POST",
@@ -268,6 +327,7 @@ class ApiDataService {
     });
   }
 
+  /** Updates an existing nurse record by ID. */
   async updateNurse(id, nurse) {
     return apiFetch(`/nurses/${id}`, {
       method: "PUT",
@@ -275,12 +335,14 @@ class ApiDataService {
     });
   }
 
+  /** Deletes a nurse record by ID. */
   async deleteNurse(id) {
     return apiFetch(`/nurses/${id}`, {
       method: "DELETE",
     });
   }
 
+  /** Creates a patient request. */
   async createRequest(request) {
     return apiFetch("/requests", {
       method: "POST",
@@ -288,6 +350,7 @@ class ApiDataService {
     });
   }
 
+  /** Updates a patient request by ID. */
   async updateRequest(id, request) {
     return apiFetch(`/requests/${id}`, {
       method: "PUT",
@@ -295,19 +358,23 @@ class ApiDataService {
     });
   }
 
+  /** Deletes a patient request by ID. */
   async deleteRequest(id) {
     return apiFetch(`/requests/${id}`, {
       method: "DELETE",
     });
   }
 
+  /** Retrieves all scheduled shifts. */
   async getShifts() {
     return apiFetch("/shifts");
   }
 
+  /** Retrieves all patient requests. */
   async getRequests() {
     return apiFetch("/requests");
   }
 }
 
+// Export one shared service instance for the application.
 export const mockDataService = new ApiDataService();
