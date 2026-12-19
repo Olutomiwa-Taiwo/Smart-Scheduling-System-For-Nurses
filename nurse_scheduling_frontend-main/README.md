@@ -1,6 +1,6 @@
 # Nurse Scheduling Frontend
 
-Frontend application for managing nurse scheduling workflows in MedCare.
+The React frontend for my independently developed Smart Scheduling System for Nurses. It provides the user-facing workflows for administrators and nurses, including authentication, dashboards, shift scheduling, request management, and account settings.
 
 This app provides:
 - Role-based login experience (admin and nurse)
