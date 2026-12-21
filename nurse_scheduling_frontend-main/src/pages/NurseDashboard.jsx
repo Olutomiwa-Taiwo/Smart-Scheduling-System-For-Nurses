@@ -29,7 +29,7 @@ import {
   TextField,
   Typography,
 } from "@mui/material";
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { useNavigate } from "react-router-dom";
 import LogoutDialog from "../components/LogoutDialog";
 import { mockDataService } from "../services/apiservices";
@@ -40,11 +40,19 @@ import {
   logout,
   updateAccount,
 } from "../utils/auth";
+import { MIN_PASSWORD_LENGTH } from "../utils/formValidation";
 
+/**
+ * Displays the signed-in nurse's assigned patients and account controls.
+ * Also prompts for a password change when the stored onboarding flag is set.
+ * @returns {JSX.Element|null} Nurse portal, or null before a user is loaded.
+ */
 export default function NurseDashboard() {
   const [user, setUser] = useState(null);
   const [patients, setPatients] = useState([]);
   const [loading, setLoading] = useState(true);
+  const [loadError, setLoadError] = useState("");
+  const submitting = useRef(false);
   const [logoutDialogOpen, setLogoutDialogOpen] = useState(false);
   const [forcePasswordDialogOpen, setForcePasswordDialogOpen] = useState(false);
   const [newPassword, setNewPassword] = useState("");
@@ -53,6 +61,7 @@ export default function NurseDashboard() {
   const [passwordError, setPasswordError] = useState("");
   const navigate = useNavigate();
 
+  // Check the session before loading assignments or displaying nurse-specific data.
   useEffect(() => {
     const currentUser = getCurrentUser();
     if (!currentUser || currentUser.role !== "nurse") {
@@ -61,25 +70,48 @@ export default function NurseDashboard() {
     }
     setUser(currentUser);
     setForcePasswordDialogOpen(Boolean(currentUser.mustChangePassword));
-
-    mockDataService
-      .getClientsForNurse(currentUser)
-      .then((clients) => setPatients(clients))
-      .catch((err) => {
-        console.error("Failed to load patients:", err);
-        setPatients([]);
-      })
-      .finally(() => setLoading(false));
   }, [navigate]);
+
+  // Load data only after the signed-in nurse has completed onboarding.
+  useEffect(() => {
+    if (!user) return;
+    if (user.mustChangePassword) {
+      setLoading(false);
+      return;
+    }
+
+    let active = true;
+    setLoading(true);
+    setLoadError("");
+    mockDataService.getClientsForNurse(user)
+      .then((clients) => { if (active) setPatients(clients); })
+      .catch(() => {
+        if (active) {
+          setLoadError("Unable to load your assigned patients. Please try again later.");
+          setPatients([]);
+        }
+      })
+      .finally(() => { if (active) setLoading(false); });
+
+    // Ignore late responses after navigating away or changing identity.
+    return () => { active = false; };
+  }, [user]);
 
   const handleLogoutClick = () => setLogoutDialogOpen(true);
 
+  /** Clears the current session and returns the nurse to the login page. */
   const handleLogoutConfirm = () => {
     logout();
     navigate("/");
   };
 
+  /**
+   * Validates the replacement password and requests an account update.
+   * On success, clears the onboarding flag in both session storage and component state.
+   * @returns {Promise<void>}
+   */
   const handleForcePasswordUpdate = async () => {
+    if (submitting.current) return;
     setPasswordError("");
 
     if (!newPassword || !confirmPassword) {
@@ -92,32 +124,39 @@ export default function NurseDashboard() {
       return;
     }
 
-    if (newPassword.length < 6) {
+    if (newPassword.length < MIN_PASSWORD_LENGTH) {
       setPasswordError("New password must be at least 6 characters.");
       return;
     }
 
+    // A replacement password must differ from the existing onboarding password.
     if (newPassword === DEFAULT_NURSE_PASSWORD) {
       setPasswordError(
-        `Please choose a password different from ${DEFAULT_NURSE_PASSWORD}.`,
+        "Please choose a password different from the onboarding password.",
       );
       return;
     }
 
+    submitting.current = true;
     setPasswordUpdateLoading(true);
-    const result = await updateAccount(DEFAULT_NURSE_PASSWORD, newPassword, "");
-    setPasswordUpdateLoading(false);
+    try {
+      const result = await updateAccount(DEFAULT_NURSE_PASSWORD, newPassword, "");
+      if (!result.success) {
+        setPasswordError(result.error || "Failed to update password.");
+        return;
+      }
 
-    if (!result.success) {
-      setPasswordError(result.error || "Failed to update password.");
-      return;
+      clearMustChangePassword();
+      setUser((prev) => ({ ...prev, mustChangePassword: false }));
+      setForcePasswordDialogOpen(false);
+      setNewPassword("");
+      setConfirmPassword("");
+    } catch {
+      setPasswordError("Failed to update password.");
+    } finally {
+      submitting.current = false;
+      setPasswordUpdateLoading(false);
     }
-
-    clearMustChangePassword();
-    setUser((prev) => ({ ...prev, mustChangePassword: false }));
-    setForcePasswordDialogOpen(false);
-    setNewPassword("");
-    setConfirmPassword("");
   };
 
   if (!user) return null;
@@ -191,6 +230,12 @@ export default function NurseDashboard() {
                     <TableRow>
                       <TableCell colSpan={4} align="center" sx={{ py: 4 }}>
                         <CircularProgress size={28} />
+                      </TableCell>
+                    </TableRow>
+                  ) : loadError ? (
+                    <TableRow>
+                      <TableCell colSpan={4}>
+                        <Alert severity="error">{loadError}</Alert>
                       </TableCell>
                     </TableRow>
                   ) : patients.length === 0 ? (

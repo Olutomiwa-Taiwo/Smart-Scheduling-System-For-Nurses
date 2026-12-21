@@ -1,154 +1,179 @@
-const BASE_URL =
-  process.env.REACT_APP_API_BASE_URL?.trim() || "/api";
+import { ApiError, requestJson } from "../services/httpClient";
 
+/** Authentication and browser-session helpers for the MedCare application. */
+const SESSION_KEYS = { token: "token", user: "current_user" };
+const SUPPORTED_ROLES = new Set(["admin", "nurse"]);
+
+// Existing backend onboarding convention. A production replacement would
+// require a server-issued, one-time credential instead of a shared password.
 export const DEFAULT_NURSE_PASSWORD = "nursepass";
 
-// ── Login ────────────────────────────────────────────────────────────────────
+/**
+ * Returns the stored user profile; a malformed or missing profile is not usable.
+ * @returns {Object|null}
+ */
+export function getCurrentUser() {
+  const stored = sessionStorage.getItem(SESSION_KEYS.user);
+  if (!stored) return null;
 
-export const login = async (role, email, password) => {
   try {
-    const response = await fetch(`${BASE_URL}/login`, {
+    const user = JSON.parse(stored);
+    return user && typeof user === "object" && !Array.isArray(user) ? user : null;
+  } catch {
+    logout();
+    return null;
+  }
+}
+
+/** @returns {string|null} The currently stored user's role. */
+export const getRole = () => getToken() ? getCurrentUser()?.role ?? null : null;
+
+/** @returns {string|null} The access token for this browser session. */
+export const getToken = () => sessionStorage.getItem(SESSION_KEYS.token);
+
+/** Removes the local session. Server-side authorization remains authoritative. */
+export function logout() {
+  sessionStorage.removeItem(SESSION_KEYS.token);
+  sessionStorage.removeItem(SESSION_KEYS.user);
+}
+
+function storeUser(user) {
+  sessionStorage.setItem(SESSION_KEYS.user, JSON.stringify(user));
+}
+
+/**
+ * Uses the backend's actual /login endpoint and flat response contract.
+ * The session is saved only after the returned token and role are validated.
+ * @param {string} role
+ * @param {string} email
+ * @param {string} password
+ * @returns {Promise<boolean>} True if authentication succeeds.
+ */
+export async function login(role, email, password) {
+  logout();
+  if (!SUPPORTED_ROLES.has(role) || !email?.trim() || !password) return false;
+
+  try {
+    const data = await requestJson("/login", {
       method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ email, password, role }),
+      authenticated: false,
+      body: JSON.stringify({ role, email: email.trim(), password }),
     });
 
-    if (!response.ok) return false;
+    if (
+      typeof data?.token !== "string" ||
+      !data.token.trim() ||
+      data.role !== role ||
+      typeof data.email !== "string" ||
+      !data.email.trim()
+    ) {
+      return false;
+    }
 
-    const data = await response.json();
-  // Response is flat: { token, email, firstName, lastName, role, message }
-    sessionStorage.setItem("token", data.token);
-    const mustChangePassword =
-      data.role === "nurse" && password === DEFAULT_NURSE_PASSWORD;
+    const name = [data.firstName, data.lastName].filter(Boolean).join(" ").trim();
+    const user = {
+      email: data.email,
+      firstName: data.firstName,
+      lastName: data.lastName,
+      role: data.role,
+      name: name || data.email,
+      mustChangePassword: role === "nurse" && password === DEFAULT_NURSE_PASSWORD,
+    };
 
-    sessionStorage.setItem(
-      "current_user",
-      JSON.stringify({
-        email: data.email,
-        firstName: data.firstName,
-        lastName: data.lastName,
-        role: data.role,
-        name: `${data.firstName} ${data.lastName}`,
-        mustChangePassword,
-      }),
-    );
+    // Preserve any explicit identity IDs supplied by a future compatible API.
+    if (data.nurseId != null) user.id = data.nurseId;
+    if (data.authUserId != null) user.authUserId = data.authUserId;
 
-    return data.role === role;
+    storeUser(user);
+    sessionStorage.setItem(SESSION_KEYS.token, data.token);
+    return true;
   } catch (error) {
-    console.error("Login failed:", error);
+    logout();
+    console.error("Login failed:", error.message);
     return false;
   }
-};
+}
 
-// ── Register ─────────────────────────────────────────────────────────────────
-
-export const signup = async (user) => {
+/**
+ * Registers a user without opening a session; the user signs in afterward.
+ * @param {Object} user - Names, email, password and selected role.
+ * @returns {Promise<boolean>} True when the registration request succeeds.
+ */
+export async function signup(user) {
   try {
-    const response = await fetch(`${BASE_URL}/register`, {
+    await requestJson("/register", {
       method: "POST",
-      headers: { "Content-Type": "application/json" },
+      authenticated: false,
       body: JSON.stringify({
-        firstName: user.firstName,
-        lastName: user.lastName,
-        email: user.email,
+        firstName: user.firstName?.trim(),
+        lastName: user.lastName?.trim(),
+        email: user.email?.trim(),
         password: user.password,
         confirmPassword: user.confirmPassword ?? user.password,
         role: user.role,
       }),
     });
-
-    if (!response.ok) {
-      const err = await response.json();
-      console.error("Signup failed:", err);
-      return false;
-    }
-
     return true;
   } catch (error) {
-    console.error("Signup error:", error);
+    console.error("Signup failed:", error.message);
     return false;
   }
-};
+}
 
-// registerUser was a localStorage duplicate of signup — now just calls signup
 export const registerUser = signup;
 
-// ── Session helpers ───────────────────────────────────────────────────────────
-
-export const getCurrentUser = () => {
-  const user = sessionStorage.getItem("current_user");
-  return user ? JSON.parse(user) : null;
-};
-
-export const getRole = () => {
+/** Clears the existing onboarding flag after the server confirms a password change. */
+export function clearMustChangePassword() {
   const user = getCurrentUser();
-  return user ? user.role : null;
-};
+  if (user) storeUser({ ...user, mustChangePassword: false });
+}
 
-export const getToken = () => sessionStorage.getItem("token");
-
-export const logout = () => {
-  sessionStorage.removeItem("token");
-  sessionStorage.removeItem("current_user");
-};
-
-export const clearMustChangePassword = () => {
-  const user = getCurrentUser();
-  if (!user) return;
-
-  sessionStorage.setItem(
-    "current_user",
-    JSON.stringify({
-      ...user,
-      mustChangePassword: false,
-    }),
-  );
-};
-
-// ── Update Account ─────────────────────────────────────────────────────────────
-
-export const updateAccount = async (currentPassword, newPassword = "", newEmail = "") => {
-  const token = sessionStorage.getItem("token");
-  if (!token) {
+/**
+ * Changes the signed-in user's password, email, or both.
+ * @param {string} currentPassword - Confirms the account owner's identity.
+ * @param {string} newPassword - Optional replacement password.
+ * @param {string} newEmail - Optional replacement email.
+ * @returns {Promise<{success: boolean, message?: string, error?: string}>}
+ */
+export async function updateAccount(currentPassword, newPassword = "", newEmail = "") {
+  if (!getToken()) {
     return { success: false, error: "Session expired or invalid" };
   }
 
-  try {
-    const body = { currentPassword };
-    if (newPassword) body.newPassword = newPassword;
-    if (newEmail) body.newEmail = newEmail;
+  const email = newEmail.trim();
+  if (!currentPassword || (!newPassword && !email)) {
+    return { success: false, error: "Provide newPassword, newEmail, or both" };
+  }
 
-    const response = await fetch(`${BASE_URL}/change-password`, {
+  const body = { currentPassword };
+  if (newPassword) body.newPassword = newPassword;
+  if (email) body.newEmail = email;
+
+  try {
+    const data = await requestJson("/change-password", {
       method: "POST",
-      headers: {
-        "Content-Type": "application/json",
-        "Authorization": `Bearer ${token}`,
-      },
       body: JSON.stringify(body),
     });
 
-    const data = await response.json();
-    if (!response.ok) {
-      return { success: false, error: data.error || "Failed to update account" };
+    // The backend may issue a replacement token when the account email changes.
+    if (typeof data?.token === "string" && data.token) {
+      sessionStorage.setItem(SESSION_KEYS.token, data.token);
     }
 
-    // If email changes, the backend returns a new token
-    if (data.token) {
-      sessionStorage.setItem("token", data.token);
+    const user = getCurrentUser();
+    if (user && (email || newPassword)) {
+      storeUser({
+        ...user,
+        ...(email ? { email } : {}),
+        ...(newPassword ? { mustChangePassword: false } : {}),
+      });
     }
-
-    // Update session storage details if email changed
-    if (newEmail) {
-      const user = getCurrentUser();
-      if (user) {
-        user.email = newEmail;
-        sessionStorage.setItem("current_user", JSON.stringify(user));
-      }
-    }
-
-    return { success: true, message: data.message };
+    return { success: true, message: data?.message };
   } catch (error) {
-    console.error("Update account failed:", error);
+    if (error instanceof ApiError) {
+      return { success: false, error: error.detail || "Failed to update account" };
+    }
+    console.error("Update account failed:", error.message);
     return { success: false, error: "Network or server error" };
   }
-};
+}

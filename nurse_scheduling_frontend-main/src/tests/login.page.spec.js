@@ -71,11 +71,11 @@ describe("Login page", () => {
     await waitFor(() => {
       expect(login).toHaveBeenCalledWith("nurse", "nurse@example.com", "secret123");
     });
-    expect(mockedNavigate).toHaveBeenCalledWith("/nurse");
+    await waitFor(() => expect(mockedNavigate).toHaveBeenCalledWith("/nurse"));
   });
 
   test("shows registration success message", async () => {
-    registerUser.mockReturnValue(true);
+    registerUser.mockResolvedValue(true);
     render(<Login />);
 
     fireEvent.click(screen.getByRole("button", { name: "New user? Register here" }));
@@ -101,8 +101,8 @@ describe("Login page", () => {
     expect(await screen.findByText("Registration successful. Please login.", {}, { timeout: 2500 })).toBeTruthy();
   });
 
-  test("shows existing-user error when registration fails", async () => {
-    registerUser.mockReturnValue(false);
+  test("shows error when registration fails", async () => {
+    registerUser.mockResolvedValue(false);
     render(<Login />);
 
     fireEvent.click(screen.getByRole("button", { name: "New user? Register here" }));
@@ -123,7 +123,7 @@ describe("Login page", () => {
     });
 
     fireEvent.click(screen.getByRole("button", { name: "Register" }));
-    expect(await screen.findByText("User already exists with this email", {}, { timeout: 2500 })).toBeTruthy();
+    expect(await screen.findByText("Registration failed. Please check your details and try again.", {}, { timeout: 2500 })).toBeTruthy();
   });
 
   test("shows invalid credentials error on failed login", async () => {
@@ -159,7 +159,7 @@ describe("Login page", () => {
     await waitFor(() => {
       expect(login).toHaveBeenCalledWith("admin", "admin@example.com", "secret123");
     }, { timeout: 2500 });
-    expect(mockedNavigate).toHaveBeenCalledWith("/admin");
+    await waitFor(() => expect(mockedNavigate).toHaveBeenCalledWith("/admin"));
   });
 
   test("supports enter key submit and password visibility toggle", async () => {
@@ -247,4 +247,22 @@ describe("Login page", () => {
     expect(await screen.findByText("Something went wrong. Please try again.", {}, { timeout: 2500 })).toBeTruthy();
   });
 
+
+  test("keeps registration pending until the asynchronous result arrives", async () => {
+    let complete;
+    registerUser.mockReturnValueOnce(new Promise((resolve) => { complete = resolve; }));
+    render(<Login />);
+    fireEvent.click(screen.getByRole("button", { name: "New user? Register here" }));
+    for (const [label, value] of [
+      ["First Name", "Jane"], ["Last Name", "Doe"], ["Email Address", "jane@example.com"],
+      ["Create Password", "secret1"], ["Confirm Password", "secret1"],
+    ]) {
+      fireEvent.change(screen.getByLabelText(label), { target: { value } });
+    }
+    fireEvent.click(screen.getByRole("button", { name: "Register" }));
+    expect(screen.getByRole("button", { name: "Registering..." }).disabled).toBe(true);
+    expect(screen.queryByText("Registration successful. Please login.")).toBeNull();
+    complete(false);
+    expect(await screen.findByText("Registration failed. Please check your details and try again.")).toBeTruthy();
+  });
 });

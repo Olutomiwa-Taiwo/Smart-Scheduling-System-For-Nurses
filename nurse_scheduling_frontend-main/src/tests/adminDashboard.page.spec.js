@@ -12,6 +12,7 @@ jest.mock(
 );
 
 jest.mock("../utils/auth", () => ({
+  DEFAULT_NURSE_PASSWORD: "nursepass",
   getCurrentUser: jest.fn(),
   logout: jest.fn(),
 }));
@@ -396,7 +397,7 @@ describe("AdminDashboard page", () => {
     fireEvent.change(screen.getByLabelText("Duration (hrs)"), {
       target: { value: "5" },
     });
-    fireEvent.click(screen.getByRole("button", { name: "Create" }));
+    fireEvent.click(screen.getByRole("button", { name: "Save" }));
 
     await waitFor(() => {
       expect(mockDataService.updateRequest).toHaveBeenCalled();
@@ -404,7 +405,7 @@ describe("AdminDashboard page", () => {
 
     mockDataService.updateRequest.mockRejectedValueOnce(new Error("update-fail"));
     fireEvent.click(requestActions[0]);
-    fireEvent.click(screen.getByRole("button", { name: "Create" }));
+    fireEvent.click(screen.getByRole("button", { name: "Save" }));
     await waitFor(() => {
       expect(consoleErrorSpy).toHaveBeenCalledWith("Failed to save request:", expect.any(Error));
     });
@@ -482,23 +483,22 @@ describe("AdminDashboard page", () => {
   });
 
   test("refresh countdown triggers periodic data refresh", async () => {
-    jest.useFakeTimers();
-
-    render(<AdminDashboard />);
-
-    await waitFor(() => {
+    // Modern timers advance Date.now as well as interval callbacks.
+    jest.useFakeTimers("modern");
+    try {
+      render(<AdminDashboard />);
+      // Wait for the first refresh to finish, not merely for requests to start.
+      expect(await screen.findByText("Nurse Joy")).toBeTruthy();
       expect(mockDataService.getRequests).toHaveBeenCalledTimes(1);
-    });
 
-    await act(async () => {
-      jest.advanceTimersByTime(31000);
-    });
+      await act(async () => {
+        jest.advanceTimersByTime(31000);
+      });
 
-    await waitFor(() => {
-      expect(mockDataService.getRequests.mock.calls.length).toBeGreaterThan(1);
-    });
-
-    jest.useRealTimers();
+      expect(mockDataService.getRequests).toHaveBeenCalledTimes(2);
+    } finally {
+      jest.useRealTimers();
+    }
   });
 
   test("renders empty states when refresh payloads are not arrays", async () => {
@@ -508,6 +508,7 @@ describe("AdminDashboard page", () => {
 
     render(<AdminDashboard />);
 
+    expect(await screen.findByText("Unable to refresh dashboard data. Please try again.")).toBeTruthy();
     expect(await screen.findByText("No nurses found.")).toBeTruthy();
 
     fireEvent.click(screen.getByRole("tab", { name: "Active Requests" }));
@@ -517,56 +518,20 @@ describe("AdminDashboard page", () => {
     expect(await screen.findByText("No shifts scheduled yet.")).toBeTruthy();
   });
 
-  test("handles nurse save errors and default register names", async () => {
-    fetchSpy.mockRejectedValueOnce(new Error("register-failed"));
+  test("validates nurse names and uses only the transactional create endpoint", async () => {
+    mockDataService.createNurse.mockRejectedValueOnce(new Error("create-failed"));
     render(<AdminDashboard />);
-
-    await waitFor(() => {
-      expect(mockDataService.getUsersByRole).toHaveBeenCalled();
-    });
+    await waitFor(() => expect(mockDataService.getUsersByRole).toHaveBeenCalled());
 
     fireEvent.click(screen.getByRole("button", { name: "Add Nurse" }));
-    fireEvent.change(screen.getByLabelText("Full Name"), {
-      target: { value: "Error Nurse" },
-    });
-    fireEvent.change(screen.getByLabelText("Skills (comma separated)"), {
-      target: { value: "ICU" },
-    });
     fireEvent.click(screen.getByRole("button", { name: "Save" }));
+    expect(await screen.findByText("Enter the nurse's full name.")).toBeTruthy();
+    expect(mockDataService.createNurse).not.toHaveBeenCalled();
 
-    await waitFor(() => {
-      expect(consoleErrorSpy).toHaveBeenCalledWith("Failed to save nurse:", expect.any(Error));
-    });
-
-    fireEvent.click(screen.getByRole("button", { name: "Cancel" }));
-    await waitFor(() => {
-      expect(screen.queryByText("Add New Nurse")).toBeNull();
-    });
-
-    fireEvent.click(screen.getByRole("button", { name: "Add Nurse" }));
-    fireEvent.change(screen.getByLabelText("Full Name"), {
-      target: { value: "" },
-    });
-    fireEvent.change(screen.getByLabelText("Skills (comma separated)"), {
-      target: { value: "ICU" },
-    });
+    fireEvent.change(screen.getByLabelText("Full Name"), { target: { value: "Error Nurse" } });
     fireEvent.click(screen.getByRole("button", { name: "Save" }));
-
-    await waitFor(() => {
-      expect(mockDataService.createNurse).toHaveBeenCalled();
-    });
-
-    const registerCalls = fetchSpy.mock.calls.filter(([url]) =>
-      String(url).includes("/register"),
-    );
-    const registerCall = registerCalls[registerCalls.length - 1];
-    expect(registerCall).toBeTruthy();
-    expect(JSON.parse(registerCall[1].body)).toEqual(
-      expect.objectContaining({
-        firstName: "Nurse",
-        lastName: "Staff",
-      }),
-    );
+    expect(await screen.findByText("create-failed")).toBeTruthy();
+    expect(fetchSpy).not.toHaveBeenCalled();
   });
 
   test("covers id and patient-name fallbacks across tabs", async () => {
@@ -675,7 +640,7 @@ describe("AdminDashboard page", () => {
 
     fireEvent.click(screen.getByRole("tab", { name: "Scheduled Requests" }));
     expect(await screen.findByText("Nurse Lower")).toBeTruthy();
-    expect(screen.getAllByText("No Id Nurse").length).toBeGreaterThan(0);
+    expect(screen.getAllByText("Unassigned nurse").length).toBeGreaterThan(0);
     fireEvent.click(screen.getByText(/Timing/));
     fireEvent.click(screen.getByText(/Timing/));
 

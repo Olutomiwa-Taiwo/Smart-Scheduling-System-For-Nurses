@@ -122,4 +122,14 @@ describe("AccountSettings page", () => {
     fireEvent.click(screen.getAllByRole("button")[0]);
     expect(mockedNavigate).toHaveBeenCalledWith(-1);
   });
+
+  test("restores the submit button even when account update throws", async () => {
+    updateAccount.mockRejectedValueOnce(new Error("network"));
+    render(<AccountSettings />);
+    fireEvent.change(screen.getByLabelText(/current password/i), { target: { value: "oldpass" } });
+    fireEvent.change(screen.getByLabelText("New Password"), { target: { value: "newpass123" } });
+    fireEvent.click(screen.getByRole("button", { name: "Save Changes" }));
+    expect(await screen.findByText("Failed to update account")).toBeTruthy();
+    expect(screen.getByRole("button", { name: "Save Changes" }).disabled).toBe(false);
+  });
 });

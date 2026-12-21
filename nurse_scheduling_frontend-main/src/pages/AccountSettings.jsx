@@ -12,10 +12,15 @@ import {
   Toolbar,
   Typography,
 } from "@mui/material";
-import { useState } from "react";
+import { useRef, useState } from "react";
 import { useNavigate } from "react-router-dom";
 import { updateAccount } from "../utils/auth";
+import { isValidEmail, MIN_PASSWORD_LENGTH } from "../utils/formValidation";
 
+/**
+ * Renders the account settings form for password and email changes.
+ * @returns {JSX.Element} Account settings page with submission feedback.
+ */
 export default function AccountSettings() {
   const [currentPassword, setCurrentPassword] = useState("");
   const [newPassword, setNewPassword] = useState("");
@@ -24,9 +29,18 @@ export default function AccountSettings() {
   const [message, setMessage] = useState("");
   const [error, setError] = useState("");
   const navigate = useNavigate();
+  const submitting = useRef(false);
 
+  /**
+   * Validates the requested account changes and submits them to the authentication utility.
+   * Clears input fields on success and displays the returned error on failure.
+   * @param {React.FormEvent} e - Account settings form submission event.
+   * @returns {Promise<void>}
+   */
   const handleSubmit = async (e) => {
     e.preventDefault();
+    if (submitting.current) return;
+    const email = newEmail.trim();
     setMessage("");
     setError("");
 
@@ -35,27 +49,40 @@ export default function AccountSettings() {
       return;
     }
 
-    if (!newPassword && !newEmail) {
+    // At least one account field must change; either field may be left blank.
+    if (!newPassword && !email) {
       setError("Provide a new Password, new Email, or both");
       return;
     }
 
-    if (newPassword && newPassword.length < 6) {
+    if (newPassword && newPassword.length < MIN_PASSWORD_LENGTH) {
       setError("New password must be at least 6 characters");
       return;
     }
 
-    setLoading(true);
-    const result = await updateAccount(currentPassword, newPassword, newEmail);
-    setLoading(false);
+    if (email && !isValidEmail(email)) {
+      setError("Enter a valid new email address.");
+      return;
+    }
 
-    if (result.success) {
-      setMessage(result.message || "Account updated successfully");
-      setNewPassword("");
-      setNewEmail("");
-      setCurrentPassword("");
-    } else {
-      setError(result.error || "Failed to update account");
+    submitting.current = true;
+    setLoading(true);
+    try {
+      const result = await updateAccount(currentPassword, newPassword, email);
+      // Clear sensitive values only after the server confirms the update.
+      if (result.success) {
+        setMessage(result.message || "Account updated successfully");
+        setNewPassword("");
+        setNewEmail("");
+        setCurrentPassword("");
+      } else {
+        setError(result.error || "Failed to update account");
+      }
+    } catch {
+      setError("Failed to update account");
+    } finally {
+      submitting.current = false;
+      setLoading(false);
     }
   };
 

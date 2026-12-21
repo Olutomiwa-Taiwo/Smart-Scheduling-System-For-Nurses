@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { useRef, useState } from "react";
 import { useNavigate } from "react-router-dom";
 
 import {
@@ -29,92 +29,104 @@ import {
 } from "@mui/material";
 
 import { login, registerUser } from "../utils/auth";
+import { isValidEmail, MIN_PASSWORD_LENGTH } from "../utils/formValidation";
 
+/**
+ * Renders the combined login and registration screen.
+ * Maintains form state and directs authenticated users to their role's dashboard.
+ * @returns {JSX.Element} Authentication form and status feedback.
+ */
 export default function Login() {
   const [isRegister, setIsRegister] = useState(false);
   const [role, setRole] = useState("nurse");
 
+  // Registration-only profile fields are retained alongside the shared credentials.
   const [firstName, setFirstName] = useState("");
   const [lastName, setLastName] = useState("");
   const [email, setEmail] = useState("");
   const [password, setPassword] = useState("");
   const [confirmPassword, setConfirmPassword] = useState("");
 
-  const [error, setError] = useState("");
+  const [feedback, setFeedback] = useState(null);
+  const submitting = useRef(false);
   const [loading, setLoading] = useState(false);
   const [showPassword, setShowPassword] = useState(false);
 
   const navigate = useNavigate();
 
+  /**
+   * Validates required fields and handles the selected authentication action.
+   * Updates the visible feedback, loading state and route rather than returning data.
+   * @returns {Promise<void>}
+   */
   const handleLogin = async () => {
-    if (
-      !email ||
-      !password ||
-      (isRegister && (!firstName || !lastName || !confirmPassword))
-    ) {
-      setError("Please fill in all fields");
+    if (submitting.current) return;
+    const fail = (message) => setFeedback({ message, severity: "error" });
+    const cleanEmail = email.trim();
+    if (!cleanEmail || !password ||
+        (isRegister && (!firstName.trim() || !lastName.trim() || !confirmPassword))) {
+      fail("Please fill in all fields");
       return;
     }
-
+    if (!isValidEmail(cleanEmail)) {
+      fail("Please enter a valid email address.");
+      return;
+    }
     if (isRegister && password !== confirmPassword) {
-      setError("Passwords do not match");
+      fail("Passwords do not match");
+      return;
+    }
+    if (isRegister && password.length < MIN_PASSWORD_LENGTH) {
+      fail(`Password must be at least ${MIN_PASSWORD_LENGTH} characters.`);
       return;
     }
 
+    submitting.current = true;
     setLoading(true);
-    setError("");
-
+    setFeedback(null);
     try {
-      await new Promise((resolve) => setTimeout(resolve, 1000));
-
       if (isRegister) {
-        const success = registerUser({
-          firstName,
-          lastName,
-          email,
+        // Registration returns a Promise; wait before showing the outcome.
+        const success = await registerUser({
+          firstName: firstName.trim(),
+          lastName: lastName.trim(),
+          email: cleanEmail,
           password,
           confirmPassword,
           role,
         });
-
         if (!success) {
-          setError("User already exists with this email");
-          setLoading(false);
+          fail("Registration failed. Please check your details and try again.");
           return;
         }
-
-        // Reset fields after successful registration
         setIsRegister(false);
         setFirstName("");
         setLastName("");
         setEmail("");
         setPassword("");
         setConfirmPassword("");
-        setError("Registration successful. Please login.");
-        setLoading(false);
+        setFeedback({ message: "Registration successful. Please login.", severity: "success" });
         return;
       }
 
-      const success = await login(role, email, password);
-
+      const success = await login(role, cleanEmail, password);
       if (!success) {
-        setError("Invalid email or password. Please try again.");
-        setLoading(false);
+        fail("Invalid email or password. Please try again.");
         return;
       }
-
-      if (role === "admin") {
-        navigate("/admin");
-      } else if (role === "nurse") {
-        navigate("/nurse");
-      }
-    } catch (err) {
-      setError("Something went wrong. Please try again.");
+      navigate(role === "admin" ? "/admin" : "/nurse");
+    } catch {
+      fail("Something went wrong. Please try again.");
     } finally {
+      submitting.current = false;
       setLoading(false);
     }
   };
 
+  /**
+   * Allows the Enter key to trigger the same action as the form button.
+   * @param {React.KeyboardEvent} e - Keyboard event from a form field.
+   */
   const handleKeyPress = (e) => {
     if (e.key === "Enter") handleLogin();
   };
@@ -298,17 +310,13 @@ export default function Login() {
           )}
 
           {/* Error / Success Message */}
-          {error && (
+          {feedback && (
             <Alert
-              severity={
-                error === "Registration successful. Please login."
-                  ? "success"
-                  : "error"
-              }
+              severity={feedback.severity}
               sx={{ mt: 2, borderRadius: 2 }}
-              onClose={() => setError("")}
+              onClose={() => setFeedback(null)}
             >
-              {error}
+              {feedback.message}
             </Alert>
           )}
 
@@ -345,9 +353,10 @@ export default function Login() {
           <Box sx={{ textAlign: "center", mt: 2 }}>
             <Button
               variant="text"
+              disabled={loading}
               onClick={() => {
                 setIsRegister(!isRegister);
-                setError("");
+                setFeedback(null);
               }}
             >
               {isRegister

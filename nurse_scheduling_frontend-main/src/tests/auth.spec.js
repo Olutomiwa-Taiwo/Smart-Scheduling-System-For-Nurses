@@ -11,15 +11,19 @@ import {
 
 describe("auth utility", () => {
   let consoleErrorSpy;
+  let originalFetch;
 
   beforeEach(() => {
-    consoleErrorSpy = jest.spyOn(console, "error").mockImplementation(() => {});
+    originalFetch = global.fetch;
     jest.restoreAllMocks();
+    consoleErrorSpy = jest.spyOn(console, "error").mockImplementation(() => {});
     sessionStorage.clear();
   });
 
   afterEach(() => {
     consoleErrorSpy.mockRestore();
+    global.fetch = originalFetch;
+    sessionStorage.clear();
   });
 
   test("login stores token and user on success", async () => {
@@ -68,6 +72,8 @@ describe("auth utility", () => {
 
     const success = await login("nurse", "admin@example.com", "secret123");
     expect(success).toBe(false);
+    expect(getToken()).toBeNull();
+    expect(getCurrentUser()).toBeNull();
   });
 
   test("login returns false on network error", async () => {
@@ -78,7 +84,7 @@ describe("auth utility", () => {
   });
 
   test("signup returns true on success", async () => {
-    global.fetch = jest.fn().mockResolvedValue({ ok: true });
+    global.fetch = jest.fn().mockResolvedValue({ ok: true, status: 201, json: async () => ({}) });
     const ok = await signup({
       firstName: "A",
       lastName: "B",
@@ -262,5 +268,20 @@ describe("auth utility", () => {
     expect(result).toEqual(
       expect.objectContaining({ success: false, error: "Network or server error" }),
     );
+  });
+
+  test("clears a corrupted session profile", () => {
+    sessionStorage.setItem("token", "stale");
+    sessionStorage.setItem("current_user", "{broken");
+    expect(getCurrentUser()).toBeNull();
+    expect(getToken()).toBeNull();
+  });
+
+  test("public login does not pass an old bearer token", async () => {
+    sessionStorage.setItem("token", "old");
+    global.fetch = jest.fn().mockResolvedValue({ ok: false, status: 401, json: async () => ({}) });
+    await login("nurse", "a@example.com", "bad");
+    expect(global.fetch.mock.calls[0][1].headers.Authorization).toBeUndefined();
+    expect(getToken()).toBeNull();
   });
 });

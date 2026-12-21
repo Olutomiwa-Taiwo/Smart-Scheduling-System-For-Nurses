@@ -1,690 +1,212 @@
-import { mockDataService } from "../services/apiservices";
+import { mockDataService as service, normalizeId } from "../services/apiservices";
+import { requestJson } from "../services/httpClient";
 
-describe("apiservices", () => {
-  let consoleErrorSpy;
-  let consoleWarnSpy;
+/** Repeatable fake responses, with no real network requests. */
+const ok = (body, status = 200) => ({
+  ok: true, status, json: async () => body,
+});
+const fail = (status, detail) => ({
+  ok: false, status, text: async () => detail,
+});
 
+const nurses = [
+  { ID: 1, name: "Alice Doe", skills: ["ICU"], available: true },
+  { id: "2", name: "Bob Doe", skills: "ER, IV" },
+];
+const shifts = [
+  { nurse_id: "1", request_id: 10 },
+  { nurse_id: 2, request_id: "11" },
+  { nurse_id: 2, request_id: 12 },
+];
+const requests = [
+  { ID: 10, patient_id: 101, patient_first_name: "Patient", patient_last_name: "One", required_skills: ["ICU"] },
+  { id: 11, patient_id: "102", required_skills: "ER" },
+  { ID: 12, patient_id: 102 },
+];
+
+describe("API service", () => {
+  let originalFetch;
   beforeEach(() => {
-    consoleErrorSpy = jest.spyOn(console, "error").mockImplementation(() => {});
-    consoleWarnSpy = jest.spyOn(console, "warn").mockImplementation(() => {});
-    jest.clearAllMocks();
+    originalFetch = global.fetch;
+    global.fetch = jest.fn();
     sessionStorage.clear();
-    global.atob = (input) =>
-      Buffer.from(input, "base64").toString("binary");
+    jest.spyOn(console, "error").mockImplementation(() => {});
   });
 
   afterEach(() => {
-    consoleErrorSpy.mockRestore();
-    consoleWarnSpy.mockRestore();
+    global.fetch = originalFetch;
+    sessionStorage.clear();
+    jest.restoreAllMocks();
   });
 
-  test("getRequests calls /requests with auth header", async () => {
-    sessionStorage.setItem("token", "abc");
-    global.fetch = jest.fn().mockResolvedValue({
-      ok: true,
-      status: 200,
-      json: async () => [],
-    });
-
-    await mockDataService.getRequests();
-
-    expect(global.fetch).toHaveBeenCalledWith(
-      expect.stringContaining("/requests"),
-      expect.objectContaining({
-        headers: expect.objectContaining({
-          Authorization: "Bearer abc",
+  describe("transport and CRUD", () => {
+    test("attaches the session token while preserving custom headers", async () => {
+      sessionStorage.setItem("token", "session-token");
+      global.fetch.mockResolvedValue(ok([]));
+      await requestJson("/requests", { headers: { "X-Trace-ID": "test" } });
+      expect(global.fetch).toHaveBeenCalledWith(
+        expect.stringContaining("/requests"),
+        expect.objectContaining({
+          headers: expect.objectContaining({
+            Authorization: "Bearer session-token",
+            "X-Trace-ID": "test",
+          }),
         }),
-      }),
-    );
-  });
-
-  test("create/update/delete request methods call expected endpoints", async () => {
-    global.fetch = jest.fn().mockResolvedValue({
-      ok: true,
-      status: 200,
-      json: async () => ({ ok: true }),
+      );
     });
 
-    await mockDataService.createRequest({ a: 1 });
-    await mockDataService.updateRequest(12, { b: 2 });
-    await mockDataService.deleteRequest(12);
-
-    expect(global.fetch).toHaveBeenCalledWith(
-      expect.stringContaining("/requests"),
-      expect.objectContaining({ method: "POST" }),
-    );
-    expect(global.fetch).toHaveBeenCalledWith(
-      expect.stringContaining("/requests/12"),
-      expect.objectContaining({ method: "PUT" }),
-    );
-    expect(global.fetch).toHaveBeenCalledWith(
-      expect.stringContaining("/requests/12"),
-      expect.objectContaining({ method: "DELETE" }),
-    );
-  });
-
-  test("create/update/delete nurse methods call expected endpoints", async () => {
-    global.fetch = jest.fn().mockResolvedValue({
-      ok: true,
-      status: 200,
-      json: async () => ({ ok: true }),
+    test("reads all three scheduling collections", async () => {
+      global.fetch.mockResolvedValue(ok([]));
+      await expect(service.getRequests()).resolves.toEqual([]);
+      await expect(service.getShifts()).resolves.toEqual([]);
+      expect(global.fetch).toHaveBeenCalledTimes(2);
     });
 
-    await mockDataService.createNurse({ name: "A" });
-    await mockDataService.updateNurse(3, { name: "B" });
-    await mockDataService.deleteNurse(3);
-
-    expect(global.fetch).toHaveBeenCalledWith(
-      expect.stringContaining("/nurses"),
-      expect.objectContaining({ method: "POST" }),
-    );
-    expect(global.fetch).toHaveBeenCalledWith(
-      expect.stringContaining("/nurses/3"),
-      expect.objectContaining({ method: "PUT" }),
-    );
-    expect(global.fetch).toHaveBeenCalledWith(
-      expect.stringContaining("/nurses/3"),
-      expect.objectContaining({ method: "DELETE" }),
-    );
-  });
-
-  test("login returns null when auth response has no token", async () => {
-    global.fetch = jest.fn().mockResolvedValue({
-      ok: true,
-      status: 200,
-      json: async () => ({ role: "nurse" }),
+    test.each([
+      ["createRequest", [{ a: 1 }], "/requests", "POST", { a: 1 }],
+      ["updateRequest", [12, { b: 2 }], "/requests/12", "PUT", { b: 2 }],
+      ["deleteRequest", [12], "/requests/12", "DELETE", undefined],
+      ["createNurse", [{ name: "A" }], "/nurses", "POST", { name: "A" }],
+      ["updateNurse", [3, { name: "B" }], "/nurses/3", "PUT", { name: "B" }],
+      ["deleteNurse", [3], "/nurses/3", "DELETE", undefined],
+    ])("%s sends the expected endpoint, method and payload", async (method, args, path, verb, body) => {
+      global.fetch.mockResolvedValue(ok({}));
+      await service[method](...args);
+      const [url, options] = global.fetch.mock.calls[0];
+      expect(url.endsWith(path)).toBe(true);
+      expect(options.method).toBe(verb);
+      expect(options.body).toBe(body === undefined ? undefined : JSON.stringify(body));
     });
 
-    const result = await mockDataService.login("x@y.com", "secret");
-    expect(result).toBeNull();
-  });
-
-  test("login resolves nurse user and stores current user", async () => {
-    const jwtPayload = Buffer.from(
-      JSON.stringify({ role: "nurse", email: "nurse@hospital.com", sub: "1" }),
-      "binary",
-    ).toString("base64");
-    const token = `aaa.${jwtPayload}.bbb`;
-
-    global.fetch = jest
-      .fn()
-      .mockResolvedValueOnce({
-        ok: true,
-        status: 200,
-        json: async () => ({ token }),
-      })
-      .mockResolvedValueOnce({
-        ok: true,
-        status: 200,
-        json: async () => [{ ID: 1, name: "nurse", skills: ["ICU"] }],
-      });
-
-    const result = await mockDataService.login("nurse@hospital.com", "secret");
-
-    expect(result).toEqual(expect.objectContaining({ role: "nurse" }));
-    expect(sessionStorage.getItem("current_user")).toBeTruthy();
-  });
-
-  test("getUsersByRole client and fallback branches", async () => {
-    global.fetch = jest.fn().mockResolvedValue({
-      ok: true,
-      status: 200,
-      json: async () => [
-        {
-          ID: 1,
-          patient_id: 10,
-          patient_first_name: "A",
-          patient_last_name: "B",
-          required_skills: ["ICU"],
-          status: "PENDING",
-        },
-      ],
+    test("handles HTTP 204 without trying to parse JSON", async () => {
+      global.fetch.mockResolvedValue(ok(null, 204));
+      await expect(service.deleteRequest(9)).resolves.toBeNull();
     });
 
-    const clients = await mockDataService.getUsersByRole("client");
-    const unknown = await mockDataService.getUsersByRole("other");
-
-    expect(clients.length).toBe(1);
-    expect(unknown).toEqual([]);
-  });
-
-  test("getUsersByRole nurse supports lowercase id and non-array skills", async () => {
-    global.fetch = jest
-      .fn()
-      .mockResolvedValueOnce({
-        ok: true,
-        status: 200,
-        json: async () => [{ id: "x1", name: "Nurse X", skills: "ICU" }],
-      })
-      .mockResolvedValueOnce({
-        ok: true,
-        status: 200,
-        json: async () => [],
-      });
-
-    const nurses = await mockDataService.getUsersByRole("nurse");
-    expect(nurses[0]).toEqual(
-      expect.objectContaining({
-        id: "x1",
-        specialty: "",
-        available: true,
-      }),
-    );
-  });
-
-  test("getUsersByRole client removes duplicates and missing patient ids", async () => {
-    global.fetch = jest.fn().mockResolvedValue({
-      ok: true,
-      status: 200,
-      json: async () => [
-        {
-          ID: 1,
-          patient_id: 10,
-          patient_first_name: "A",
-          patient_last_name: "B",
-          required_skills: "ICU",
-          status: "PENDING",
-        },
-        {
-          ID: 2,
-          patient_id: 10,
-          required_skills: "ER",
-          status: "PENDING",
-        },
-        {
-          ID: 3,
-          patient_id: null,
-          status: "PENDING",
-        },
-      ],
+    test("exposes the status and server error text", async () => {
+      global.fetch.mockResolvedValue(fail(403, "Forbidden"));
+      await expect(service.getRequests()).rejects.toThrow("API Error [403] /requests: Forbidden");
     });
 
-    const clients = await mockDataService.getUsersByRole("client");
-    expect(clients).toHaveLength(1);
-    expect(clients[0]).toEqual(
-      expect.objectContaining({
-        p_id: 10,
-        name: "A B",
-        condition: "ICU",
-      }),
-    );
-  });
-
-  test("getRequests throws with response error text", async () => {
-    global.fetch = jest.fn().mockResolvedValue({
-      ok: false,
-      status: 500,
-      text: async () => "boom",
+    test("handles a JSON error payload", async () => {
+      global.fetch.mockResolvedValue(fail(400, '{"error":"Invalid duration"}'));
+      await expect(service.getRequests()).rejects.toMatchObject({ status: 400, detail: "Invalid duration" });
     });
 
-    await expect(mockDataService.getRequests()).rejects.toThrow(
-      "API Error [500] /requests: boom",
-    );
-  });
-
-  test("deleteRequest accepts 204 no-content responses", async () => {
-    global.fetch = jest.fn().mockResolvedValue({
-      ok: true,
-      status: 204,
-      text: async () => "",
+    test("rejects malformed collection responses", async () => {
+      global.fetch.mockResolvedValue(ok({ unexpected: true }));
+      await expect(service.getRequests()).rejects.toThrow("Invalid requests response");
     });
 
-    const result = await mockDataService.deleteRequest(9);
-    expect(result).toBeNull();
+    test("rejects a missing ID before making a network request", () => {
+      expect(() => service.deleteNurse(undefined)).toThrow("Record identifier is required");
+      expect(global.fetch).not.toHaveBeenCalled();
+    });
   });
 
-  test("login supports non-nurse role and access_token", async () => {
-    const jwtPayload = Buffer.from(
-      JSON.stringify({ role: "admin", email: "admin@hospital.com", id: "55" }),
-      "binary",
-    ).toString("base64");
-    const token = `aaa.${jwtPayload}.bbb`;
-
-    global.fetch = jest.fn().mockResolvedValue({
-      ok: true,
-      status: 200,
-      json: async () => ({ access_token: token }),
+  describe("data normalization and assignment filtering", () => {
+    test("normalizes numeric and string IDs consistently", () => {
+      expect(normalizeId(12)).toBe(normalizeId("12"));
+      expect(normalizeId(undefined)).toBeNull();
     });
 
-    const result = await mockDataService.login("admin@hospital.com", "secret");
-
-    expect(result).toEqual(
-      expect.objectContaining({
-        role: "admin",
-        email: "admin@hospital.com",
-      }),
-    );
-  });
-
-  test("login for nurse falls back to first nurse when no direct match", async () => {
-    const jwtPayload = Buffer.from(
-      JSON.stringify({ role: "nurse", email: "someone@hospital.com", sub: "8" }),
-      "binary",
-    ).toString("base64");
-    const token = `aaa.${jwtPayload}.bbb`;
-
-    global.fetch = jest
-      .fn()
-      .mockResolvedValueOnce({
-        ok: true,
-        status: 200,
-        json: async () => ({ token }),
-      })
-      .mockResolvedValueOnce({
-        ok: true,
-        status: 200,
-        json: async () => [
-          { ID: 22, name: "first", skills: ["ICU"], available: false },
-        ],
-      });
-
-    const result = await mockDataService.login("someone@hospital.com", "secret");
-    expect(result).toEqual(
-      expect.objectContaining({
-        id: "22",
-        role: "nurse",
-        specialty: "ICU",
-      }),
-    );
-  });
-
-  test("login nurse keeps email user when nurses list is empty", async () => {
-    const jwtPayload = Buffer.from(
-      JSON.stringify({ role: "nurse", email: "empty@hospital.com", sub: "8" }),
-      "binary",
-    ).toString("base64");
-    const token = `aaa.${jwtPayload}.bbb`;
-
-    global.fetch = jest
-      .fn()
-      .mockResolvedValueOnce({
-        ok: true,
-        status: 200,
-        json: async () => ({ token }),
-      })
-      .mockResolvedValueOnce({
-        ok: true,
-        status: 200,
-        json: async () => [],
-      });
-
-    const result = await mockDataService.login("empty@hospital.com", "secret");
-    expect(result).toEqual(
-      expect.objectContaining({
-        name: "empty@hospital.com",
-        email: "empty@hospital.com",
-        role: "nurse",
-      }),
-    );
-  });
-
-  test("login uses default nurse role and email fallback from argument", async () => {
-    const jwtPayload = Buffer.from(JSON.stringify({ id: "44" }), "binary").toString(
-      "base64",
-    );
-    const token = `aaa.${jwtPayload}.bbb`;
-
-    global.fetch = jest
-      .fn()
-      .mockResolvedValueOnce({
-        ok: true,
-        status: 200,
-        json: async () => ({ token }),
-      })
-      .mockResolvedValueOnce({
-        ok: true,
-        status: 200,
-        json: async () => [{ ID: 44, name: "fallback", skills: [] }],
-      });
-
-    const result = await mockDataService.login("fallback@hospital.com", "secret");
-    expect(result).toEqual(
-      expect.objectContaining({
-        role: "nurse",
-        email: "fallback@hospital.com",
-      }),
-    );
-  });
-
-  test("login nurse resolves unknown id when nurse lookup fails", async () => {
-    const jwtPayload = Buffer.from(
-      JSON.stringify({ role: "nurse", email: "n2@hospital.com", sub: "77" }),
-      "binary",
-    ).toString("base64");
-    const token = `aaa.${jwtPayload}.bbb`;
-
-    global.fetch = jest
-      .fn()
-      .mockResolvedValueOnce({
-        ok: true,
-        status: 200,
-        json: async () => ({ jwt: token }),
-      })
-      .mockResolvedValueOnce({
-        ok: false,
-        status: 404,
-        text: async () => "missing",
-      });
-
-    const result = await mockDataService.login("n2@hospital.com", "secret");
-    expect(result).toEqual(
-      expect.objectContaining({
-        role: "nurse",
-        id: "77",
-      }),
-    );
-  });
-
-  test("login nurse uses nurse-unknown fallback when payload has no sub/id", async () => {
-    const jwtPayload = Buffer.from(
-      JSON.stringify({ role: "nurse", email: "n3@hospital.com" }),
-      "binary",
-    ).toString("base64");
-    const token = `aaa.${jwtPayload}.bbb`;
-
-    global.fetch = jest
-      .fn()
-      .mockResolvedValueOnce({
-        ok: true,
-        status: 200,
-        json: async () => ({ jwt: token }),
-      })
-      .mockResolvedValueOnce({
-        ok: false,
-        status: 500,
-        text: async () => "missing",
-      });
-
-    const result = await mockDataService.login("n3@hospital.com", "secret");
-    expect(result).toEqual(
-      expect.objectContaining({
-        role: "nurse",
-        id: "nurse-unknown",
-      }),
-    );
-  });
-
-  test("getUsers maps assigned patients from shifts", async () => {
-    global.fetch = jest
-      .fn()
-      .mockResolvedValueOnce({
-        ok: true,
-        status: 200,
-        json: async () => [
-          { ID: 1, name: "A", skills: ["IV"], available: true },
-          { ID: 2, name: "B", skills: ["ICU"], available: false },
-        ],
-      })
-      .mockResolvedValueOnce({
-        ok: true,
-        status: 200,
-        json: async () => [
-          { nurse_id: 1, request_id: 10 },
-          { nurse_id: 1, request_id: 11 },
-          { nurse_id: 2, request_id: 12 },
-        ],
-      });
-
-    const users = await mockDataService.getUsers();
-    expect(users[0]).toEqual(
-      expect.objectContaining({
-        id: "1",
-        assignedPatients: [10, 11],
-      }),
-    );
-    expect(users[1]).toEqual(
-      expect.objectContaining({
-        id: "2",
-        assignedPatients: [12],
-      }),
-    );
-  });
-
-  test("getUsersByRole nurse returns transformed users", async () => {
-    global.fetch = jest
-      .fn()
-      .mockResolvedValueOnce({
-        ok: true,
-        status: 200,
-        json: async () => [{ ID: 5, name: "Nurse Five", skills: ["ICU"] }],
-      })
-      .mockResolvedValueOnce({
-        ok: true,
-        status: 200,
-        json: async () => [{ nurse_id: 5, request_id: 42 }],
-      });
-
-    const nurses = await mockDataService.getUsersByRole("nurse");
-    expect(nurses).toEqual(
-      expect.arrayContaining([
-        expect.objectContaining({ id: "5", assignedPatients: [42] }),
-      ]),
-    );
-  });
-
-  test("getClientsForNurse returns assigned request-derived clients", async () => {
-    global.fetch = jest
-      .fn()
-      .mockResolvedValueOnce({
-        ok: true,
-        status: 200,
-        json: async () => [{ nurse_id: 5, request_id: 12 }],
-      })
-      .mockResolvedValueOnce({
-        ok: true,
-        status: 200,
-        json: async () => [{ ID: 5, name: "N5" }],
-      })
-      .mockResolvedValueOnce({
-        ok: true,
-        status: 200,
-        json: async () => [
-          {
-            ID: 12,
-            patient_id: 200,
-            patient_first_name: "Pa",
-            patient_last_name: "Ti",
-            required_skills: ["ICU"],
-            status: "PENDING",
-          },
-        ],
-      });
-
-    const clients = await mockDataService.getClientsForNurse({
-      id: 5,
-      name: "N5",
-    });
-    expect(clients).toEqual(
-      expect.arrayContaining([
-        expect.objectContaining({ p_id: 200, role: "client" }),
-      ]),
-    );
-  });
-
-  test("getClientsForNurse matches by name and filters assigned ids", async () => {
-    global.fetch = jest
-      .fn()
-      .mockResolvedValueOnce({
-        ok: true,
-        status: 200,
-        json: async () => [
-          { nurse_id: 6, request_id: 10 },
-          { nurse_id: 6, request_id: 11 },
-        ],
-      })
-      .mockResolvedValueOnce({
-        ok: true,
-        status: 200,
-        json: async () => [{ ID: 6, name: "Jane Doe", email: "jd@h.com" }],
-      })
-      .mockResolvedValueOnce({
-        ok: true,
-        status: 200,
-        json: async () => [
-          { ID: 10, patient_id: 500, patient_first_name: "A", patient_last_name: "B", required_skills: "ICU", status: "PENDING" },
-          { ID: 12, patient_id: 501, patient_first_name: "X", patient_last_name: "Y", required_skills: ["ER"], status: "PENDING" },
-        ],
-      });
-
-    const clients = await mockDataService.getClientsForNurse({
-      firstName: "Jane",
-      lastName: "Doe",
-    });
-    expect(clients).toHaveLength(1);
-    expect(clients[0]).toEqual(expect.objectContaining({ p_id: 500, condition: "ICU" }));
-  });
-
-  test("getClientsForNurse matches by email and supports lowercase ids", async () => {
-    global.fetch = jest
-      .fn()
-      .mockResolvedValueOnce({
-        ok: true,
-        status: 200,
-        json: async () => [{ nurse_id: "a1", request_id: "r2" }],
-      })
-      .mockResolvedValueOnce({
-        ok: true,
-        status: 200,
-        json: async () => [{ id: "a1", name: "N", email: "n@h.com" }],
-      })
-      .mockResolvedValueOnce({
-        ok: true,
-        status: 200,
-        json: async () => [{ id: "r2", patient_id: 321, status: "PENDING" }],
-      });
-
-    const clients = await mockDataService.getClientsForNurse({ email: "n@h.com" });
-    expect(clients).toHaveLength(1);
-    expect(clients[0]).toEqual(
-      expect.objectContaining({
-        p_id: 321,
-        name: "Patient 321",
-      }),
-    );
-  });
-
-  test("getClientsForNurse returns empty when nurse record is not found", async () => {
-    global.fetch = jest
-      .fn()
-      .mockResolvedValueOnce({
-        ok: true,
-        status: 200,
-        json: async () => [{ nurse_id: 2, request_id: 10 }],
-      })
-      .mockResolvedValueOnce({
-        ok: true,
-        status: 200,
-        json: async () => [{ ID: 2, name: "Someone Else" }],
-      })
-      .mockResolvedValueOnce({
-        ok: true,
-        status: 200,
-        json: async () => [{ ID: 10, patient_id: 100, status: "PENDING" }],
-      });
-
-    const clients = await mockDataService.getClientsForNurse({
-      id: 99,
-      name: "Missing Nurse",
-      email: "missing@nurse.internal",
+    test("joins mixed-case IDs and retains editable nurse skills", async () => {
+      global.fetch.mockResolvedValueOnce(ok(nurses)).mockResolvedValueOnce(ok(shifts));
+      const users = await service.getUsers();
+      expect(users[0]).toMatchObject({ id: "1", skills: ["ICU"], assignedPatients: [10] });
+      expect(users[1]).toMatchObject({ id: "2", specialty: "ER, IV", assignedPatients: ["11", 12] });
     });
 
-    expect(consoleWarnSpy).toHaveBeenCalled();
-    expect(clients).toEqual([]);
-  });
-
-  test("getClientsForNurse returns empty array on failure", async () => {
-    global.fetch = jest.fn().mockRejectedValue(new Error("network"));
-    const clients = await mockDataService.getClientsForNurse({ id: 5 });
-    expect(clients).toEqual([]);
-  });
-
-  test("getClientsForNurse with missing name triggers warning path", async () => {
-    const errorSpy = jest.spyOn(console, "error").mockImplementation(() => {});
-    const clients = await mockDataService.getClientsForNurse(undefined);
-    expect(errorSpy).toHaveBeenCalled();
-    expect(clients).toEqual([]);
-    errorSpy.mockRestore();
-  });
-
-  test("getClientsForNurse matches by direct name string", async () => {
-    global.fetch = jest
-      .fn()
-      .mockResolvedValueOnce({
-        ok: true,
-        status: 200,
-        json: async () => [{ nurse_id: 7, request_id: 88 }],
-      })
-      .mockResolvedValueOnce({
-        ok: true,
-        status: 200,
-        json: async () => [{ ID: 7, name: "Name Match" }],
-      })
-      .mockResolvedValueOnce({
-        ok: true,
-        status: 200,
-        json: async () => [{ ID: 88, patient_id: 111, status: "PENDING" }],
-      });
-
-    const clients = await mockDataService.getClientsForNurse({ name: "name match" });
-    expect(clients).toHaveLength(1);
-    expect(clients[0]).toEqual(expect.objectContaining({ p_id: 111 }));
-  });
-
-  test("token and current user helpers", () => {
-    mockDataService.setToken("zzz");
-    sessionStorage.setItem("current_user", JSON.stringify({ id: "1" }));
-
-    expect(sessionStorage.getItem("token")).toBe("zzz");
-    expect(mockDataService.getCurrentUser()).toEqual({ id: "1" });
-
-    mockDataService.logout();
-    expect(sessionStorage.getItem("token")).toBeNull();
-    expect(sessionStorage.getItem("current_user")).toBeNull();
-  });
-
-  test("getShifts calls /shifts endpoint", async () => {
-    global.fetch = jest.fn().mockResolvedValue({
-      ok: true,
-      status: 200,
-      json: async () => [{ ID: 1 }],
+    test("deduplicates patients with equivalent numeric and string IDs", async () => {
+      global.fetch.mockResolvedValue(ok([...requests, { ID: 13, patient_id: null }]));
+      const clients = await service.getUsersByRole("client");
+      expect(clients).toHaveLength(2);
+      expect(clients[1]).toMatchObject({ id: 11, name: "Patient 102" });
     });
 
-    const shifts = await mockDataService.getShifts();
-    expect(shifts).toEqual([{ ID: 1 }]);
-    expect(global.fetch).toHaveBeenCalledWith(
-      expect.stringContaining("/shifts"),
-      expect.objectContaining({
-        headers: expect.objectContaining({
-          "Content-Type": "application/json",
-        }),
-      }),
-    );
+    test("unsupported roles return an empty list", async () => {
+      await expect(service.getUsersByRole("other")).resolves.toEqual([]);
+      expect(global.fetch).not.toHaveBeenCalled();
+    });
+
+    const mockAssignments = (records = nurses) => {
+      global.fetch
+        .mockResolvedValueOnce(ok(shifts))
+        .mockResolvedValueOnce(ok(records))
+        .mockResolvedValueOnce(ok(requests));
+    };
+
+    test("returns only requests assigned to the identified nurse", async () => {
+      mockAssignments();
+      const result = await service.getClientsForNurse({ id: "2" });
+      expect(result.map((client) => client.id)).toEqual([11, 12]);
+    });
+
+    test("an explicit nurse ID takes priority over a conflicting name", async () => {
+      mockAssignments();
+      const result = await service.getClientsForNurse({ id: 1, name: "Bob Doe" });
+      expect(result.map((client) => client.id)).toEqual([10]);
+    });
+
+    test("resolves a unique legacy name", async () => {
+      mockAssignments();
+      const result = await service.getClientsForNurse({ firstName: "Alice", lastName: "Doe" });
+      expect(result).toHaveLength(1);
+    });
+
+    test("resolves by explicitly provided auth user ID", async () => {
+      mockAssignments([{ ...nurses[0], auth_user_id: 77 }, nurses[1]]);
+      const result = await service.getClientsForNurse({ authUserId: "77" });
+      expect(result.map((client) => client.id)).toEqual([10]);
+    });
+
+    test("resolves by exact email when present", async () => {
+      mockAssignments([{ ...nurses[0], email: "alice@example.com" }, nurses[1]]);
+      await expect(service.getClientsForNurse({ email: "ALICE@example.com" })).resolves.toHaveLength(1);
+    });
+
+    test("does not substitute another nurse when no identity matches", async () => {
+      mockAssignments();
+      await expect(service.getClientsForNurse({ name: "Unknown" })).rejects.toThrow("could not be uniquely identified");
+    });
+
+    test("rejects ambiguous duplicate names", async () => {
+      mockAssignments([nurses[0], { ...nurses[1], name: "Alice Doe" }]);
+      await expect(service.getClientsForNurse({ name: "Alice Doe" })).rejects.toThrow("could not be uniquely identified");
+    });
+
+    test("distinguishes a failed lookup from a valid empty assignment list", async () => {
+      global.fetch.mockRejectedValue(new Error("network unavailable"));
+      await expect(service.getClientsForNurse({ id: 1 })).rejects.toThrow("network unavailable");
+    });
+
+    test("a missing identity cannot initiate requests", async () => {
+      await expect(service.getClientsForNurse(undefined)).rejects.toThrow("identity is required");
+      expect(global.fetch).not.toHaveBeenCalled();
+    });
   });
 
-  test("uses trimmed API base url from environment when provided", async () => {
-    const previousBaseUrl = process.env.REACT_APP_API_BASE_URL;
-    process.env.REACT_APP_API_BASE_URL = "  /custom-api  ";
-
-    jest.resetModules();
-    let isolatedService;
-    jest.isolateModules(() => {
-      isolatedService = require("../services/apiservices").mockDataService;
+  describe("session compatibility", () => {
+    test("uses the real login endpoint and flat response contract", async () => {
+      global.fetch.mockResolvedValue(ok({
+        token: "token", role: "nurse", email: "alice@example.com",
+        firstName: "Alice", lastName: "Doe",
+      }));
+      const user = await service.login("alice@example.com", "password");
+      expect(global.fetch).toHaveBeenCalledWith(
+        expect.stringContaining("/login"),
+        expect.objectContaining({ body: JSON.stringify({ role: "nurse", email: "alice@example.com", password: "password" }) }),
+      );
+      expect(user).toMatchObject({ name: "Alice Doe", role: "nurse" });
+      expect(service.getCurrentUser()).toEqual(user);
+      service.logout();
+      expect(service.getCurrentUser()).toBeNull();
     });
 
-    global.fetch = jest.fn().mockResolvedValue({
-      ok: true,
-      status: 200,
-      json: async () => [],
+    test("rejects a missing token and does not leave a session", async () => {
+      global.fetch.mockResolvedValue(ok({ role: "nurse" }));
+      await expect(service.login("alice@example.com", "password")).resolves.toBeNull();
+      expect(sessionStorage.getItem("token")).toBeNull();
     });
-
-    await isolatedService.getRequests();
-
-    expect(global.fetch).toHaveBeenCalledWith(
-      expect.stringContaining("/custom-api/requests"),
-      expect.any(Object),
-    );
-
-    process.env.REACT_APP_API_BASE_URL = previousBaseUrl;
-    jest.resetModules();
   });
 });

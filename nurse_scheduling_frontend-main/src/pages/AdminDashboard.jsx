@@ -1,45 +1,37 @@
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useNavigate } from "react-router-dom";
 import LogoutDialog from "../components/LogoutDialog";
+import {
+  NursesTab, ActiveRequestsTab, CompletedRequestsTab, CancelledRequestsTab,
+  ScheduledShiftsTab, BLUE_MAIN, BLUE_DARK,
+} from "../components/AdminDashboardTables";
 import { mockDataService } from "../services/apiservices";
-import { getCurrentUser, logout } from "../utils/auth";
+import { DEFAULT_NURSE_PASSWORD, getCurrentUser, logout } from "../utils/auth";
+import {
+  EMPTY_NURSE_FORM, EMPTY_REQUEST_FORM, buildNursePayload, buildRequestPayload,
+  groupRequests, indexById, nurseEmail, sortByDate, toLocalDateInput,
+} from "../utils/dashboardUtils";
 
 import {
+  Alert,
   AppBar,
-  Avatar,
   Box,
   Button,
-  Card,
-  CardContent,
-  Chip,
-  CircularProgress,
   Container,
   Dialog,
   DialogActions,
   DialogContent,
   DialogTitle,
   Grid,
-  IconButton,
-  Paper,
   Tab,
-  Table,
-  TableBody,
-  TableCell,
-  TableContainer,
-  TableHead,
-  TableRow,
   Tabs,
   TextField,
   Toolbar,
-  Tooltip,
   Typography,
 } from "@mui/material";
 
 import {
-  Add,
   CancelOutlined,
-  Delete,
-  Edit,
   ExitToApp,
   CheckCircleOutline,
   LocalHospital,
@@ -48,15 +40,13 @@ import {
   Settings,
 } from "@mui/icons-material";
 
-// ── Light-blue palette constants ─────────────────────────────────────────────
-const BLUE_MAIN = "#0288d1"; // AppBar
-const BLUE_DARK = "#01579b"; // Tab band
-const BLUE_LIGHT = "#e1f5fe"; // Table header bg
-const BLUE_AVATAR = "#0288d1"; // Avatar bg (nurses)
-const TEAL_AVATAR = "#00838f"; // Avatar bg (patients / shifts)
 const SHIFTS_REFRESH_INTERVAL_SECONDS = 30;
-const API_BASE_URL = process.env.REACT_APP_API_BASE_URL?.trim() || "/api";
 
+/**
+ * Renders the administrative portal for nurses, patient requests and scheduled shifts.
+ * Coordinates data loading, periodic refresh, sorting and create/edit/delete dialogs.
+ * @returns {JSX.Element|null} Admin portal, or null before the session is loaded.
+ */
 export default function AdminDashboard() {
   const [user, setUser] = useState(null);
   const [tabValue, setTabValue] = useState(0);
@@ -64,11 +54,19 @@ export default function AdminDashboard() {
   const [nurses, setNurses] = useState([]);
   const [shifts, setShifts] = useState([]);
   const [loading, setLoading] = useState(false);
+  const [loadError, setLoadError] = useState("");
+  const [actionError, setActionError] = useState("");
+  const [saving, setSaving] = useState(false);
+  const isSaving = useRef(false);
+  const requestVersion = useRef(0);
+  const refreshing = useRef(false);
+  const nextRefreshAt = useRef(0);
   const [logoutDialogOpen, setLogoutDialogOpen] = useState(false);
 
+  // Nurse editor state distinguishes creating a new record from editing an existing one.
   const [nurseDialogOpen, setNurseDialogOpen] = useState(false);
   const [editingNurse, setEditingNurse] = useState(null);
-  const [nurseFormData, setNurseFormData] = useState({ name: "", skills: "" });
+  const [nurseFormData, setNurseFormData] = useState(EMPTY_NURSE_FORM);
 
   const [openCredentialsDialog, setOpenCredentialsDialog] = useState(false);
   const [createdCredentials, setCreatedCredentials] = useState(null);
@@ -83,34 +81,47 @@ export default function AdminDashboard() {
   const [shiftsRefreshCountdown, setShiftsRefreshCountdown] = useState(
     SHIFTS_REFRESH_INTERVAL_SECONDS,
   );
-  const [requestFormData, setRequestFormData] = useState({
-    patient_id: "",
-    patient_first_name: "",
-    patient_last_name: "",
-    required_skills: "",
-    shift_date: "",
-    duration: "",
-  });
+  const [requestFormData, setRequestFormData] = useState(EMPTY_REQUEST_FORM);
 
   const navigate = useNavigate();
 
+  /**
+   * Fetches requests, nurse records and shifts concurrently, then updates dashboard state.
+   * Records the last successful refresh time and resets the countdown.
+   * @returns {Promise<void>}
+   */
   const refreshData = useCallback(async () => {
+    const version = ++requestVersion.current;
+    refreshing.current = true;
+    nextRefreshAt.current = Date.now() + SHIFTS_REFRESH_INTERVAL_SECONDS * 1000;
+    setShiftsRefreshCountdown(SHIFTS_REFRESH_INTERVAL_SECONDS);
     setLoading(true);
+    setLoadError("");
     try {
       const [reqData, nurseData, shiftData] = await Promise.all([
         mockDataService.getRequests(),
         mockDataService.getUsersByRole("nurse"),
         mockDataService.getShifts(),
       ]);
-      setRequests(Array.isArray(reqData) ? reqData : []);
-      setNurses(Array.isArray(nurseData) ? nurseData : []);
-      setShifts(Array.isArray(shiftData) ? shiftData : []);
+      // A newer refresh or unmount invalidates older results.
+      if (version !== requestVersion.current) return;
+      if (![reqData, nurseData, shiftData].every(Array.isArray)) {
+        throw new TypeError("Invalid dashboard response");
+      }
+      setRequests(reqData);
+      setNurses(nurseData);
+      setShifts(shiftData);
       setLastShiftsUpdated(new Date());
-      setShiftsRefreshCountdown(SHIFTS_REFRESH_INTERVAL_SECONDS);
     } catch (err) {
-      console.error("Failed to fetch data:", err);
+      if (version === requestVersion.current) {
+        console.error("Failed to fetch data:", err);
+        setLoadError("Unable to refresh dashboard data. Please try again.");
+      }
     } finally {
-      setLoading(false);
+      if (version === requestVersion.current) {
+        refreshing.current = false;
+        setLoading(false);
+      }
     }
   }, []);
 
@@ -122,104 +133,124 @@ export default function AdminDashboard() {
     }
     setUser(currentUser);
     refreshData();
+    return () => {
+      requestVersion.current += 1;
+      refreshing.current = false;
+    };
   }, [navigate, refreshData]);
 
+  // Keep the state updater pure and never start a second automatic refresh
+  // while the current one is pending.
   useEffect(() => {
     if (!user) return;
-
     const intervalId = setInterval(() => {
-      setShiftsRefreshCountdown((prev) => {
-        if (prev <= 1) {
-          refreshData();
-          return SHIFTS_REFRESH_INTERVAL_SECONDS;
-        }
-        return prev - 1;
-      });
+      const seconds = Math.max(0, Math.ceil((nextRefreshAt.current - Date.now()) / 1000));
+      if (seconds === 0 && !refreshing.current) refreshData();
+      else setShiftsRefreshCountdown(seconds);
     }, 1000);
-
     return () => clearInterval(intervalId);
   }, [user, refreshData]);
 
+  /** Clears the session and navigates back to the login screen. */
   const handleLogoutConfirm = () => {
     logout();
     navigate("/");
   };
   const handleTabChange = (_, v) => setTabValue(v);
+  const closeCredentialsDialog = () => {
+    setOpenCredentialsDialog(false);
+    setCreatedCredentials(null);
+  };
 
   // ── Nurse Handlers ────────────────────────────────────────────────────────
+  /**
+   * Opens the nurse editor with existing values or a blank create form.
+   * @param {Object|null} nurse - Nurse being edited, or null for a new profile.
+   */
   const handleOpenNurseDialog = (nurse = null) => {
+    setActionError("");
     if (nurse) {
       setEditingNurse(nurse);
       setNurseFormData({
         name: nurse.name,
         skills: Array.isArray(nurse.skills)
           ? nurse.skills.join(", ")
-          : nurse.skills || "",
+          : nurse.skills || nurse.specialty || "",
       });
     } else {
       setEditingNurse(null);
-      setNurseFormData({ name: "", skills: "" });
+      setNurseFormData(EMPTY_NURSE_FORM);
     }
     setNurseDialogOpen(true);
   };
 
+  /**
+   * Validates nurse fields and saves the selected record.
+   * The backend already creates the nurse profile and login in one transaction.
+   */
   const handleSaveNurse = async () => {
-    const payload = {
-      ...nurseFormData,
-      skills: nurseFormData.skills
-        .split(",")
-        .map((s) => s.trim())
-        .filter(Boolean),
-    };
+    if (isSaving.current) return;
+    setActionError("");
+    isSaving.current = true;
+    setSaving(true);
     try {
+      const payload = buildNursePayload(nurseFormData);
       if (editingNurse) {
-        await mockDataService.updateNurse(
-          editingNurse.id || editingNurse.ID,
-          payload,
-        );
+        await mockDataService.updateNurse(editingNurse.id ?? editingNurse.ID, payload);
       } else {
-        const firstName = nurseFormData.name.split(" ")[0] || "Nurse";
-        const lastName =
-          nurseFormData.name.split(" ").slice(1).join(" ") || "Staff";
-        const email = `${firstName.toLowerCase()}.${lastName.toLowerCase()}@nurse.internal`;
-        const password = "nursepass";
-
-        await fetch(`${API_BASE_URL}/register`, {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({
-            firstName,
-            lastName,
-            email,
-            password,
-            confirmPassword: password,
-            role: "nurse",
-          }),
-        });
-
+        // Avoid requesting another account with the same generated email.
+        const email = nurseEmail(payload.name);
+        if (nurses.some((nurse) => nurseEmail(nurse.name ?? "") === email)) {
+          throw new Error("A nurse with this name is already listed.");
+        }
         await mockDataService.createNurse(payload);
-        setCreatedCredentials({ email, password });
+        setCreatedCredentials({ email, password: DEFAULT_NURSE_PASSWORD });
         setOpenCredentialsDialog(true);
       }
-      refreshData();
       setNurseDialogOpen(false);
+      await refreshData();
     } catch (err) {
       console.error("Failed to save nurse:", err);
+      setActionError(err.message || "Unable to save the nurse.");
+    } finally {
+      isSaving.current = false;
+      setSaving(false);
     }
   };
 
+  /**
+   * Requests confirmation before deleting the selected nurse, then refreshes the dashboard.
+   * @param {string|number} id - Nurse record identifier.
+   * @returns {Promise<void>}
+   */
   const handleDeleteNurse = async (id) => {
-    if (!window.confirm("Are you sure you want to delete this nurse?")) return;
+    if (isSaving.current || !window.confirm("Are you sure you want to delete this nurse?")) return;
+    setActionError("");
+    if (id == null || id === "") {
+      setActionError("This nurse has no valid record ID.");
+      return;
+    }
+    isSaving.current = true;
+    setSaving(true);
     try {
       await mockDataService.deleteNurse(id);
-      refreshData();
+      await refreshData();
     } catch (err) {
       console.error("Failed to delete nurse:", err);
+      setActionError("Unable to delete the nurse.");
+    } finally {
+      isSaving.current = false;
+      setSaving(false);
     }
   };
 
   // ── Request Handlers ──────────────────────────────────────────────────────
+  /**
+   * Populates the patient-request editor from a record or resets it for a new request.
+   * @param {Object|null} req - Request to edit, or null for a new request.
+   */
   const handleOpenRequestDialog = (req = null) => {
+    setActionError("");
     if (req) {
       setEditingRequest(req);
       setRequestFormData({
@@ -229,113 +260,99 @@ export default function AdminDashboard() {
         required_skills: Array.isArray(req.required_skills)
           ? req.required_skills.join(", ")
           : req.required_skills || "",
-        shift_date: req.shift_date
-          ? new Date(req.shift_date).toISOString().slice(0, 16)
-          : "",
+        // Format the stored date for the datetime-local input.
+        shift_date: toLocalDateInput(req.shift_date),
         duration: req.duration,
       });
     } else {
       setEditingRequest(null);
-      setRequestFormData({
-        patient_id: "",
-        patient_first_name: "",
-        patient_last_name: "",
-        required_skills: "",
-        shift_date: "",
-        duration: "",
-      });
+      setRequestFormData(EMPTY_REQUEST_FORM);
     }
     setRequestDialogOpen(true);
   };
 
+  /**
+   * Converts form values into the backend request shape and creates or updates the record.
+   * @returns {Promise<void>}
+   */
   const handleSaveRequest = async () => {
-    const payload = {
-      ...requestFormData,
-      patient_id: parseInt(requestFormData.patient_id),
-      duration: parseInt(requestFormData.duration),
-      required_skills: requestFormData.required_skills
-        .split(",")
-        .map((s) => s.trim())
-        .filter(Boolean),
-      shift_date: new Date(requestFormData.shift_date).toISOString(),
-    };
+    if (isSaving.current) return;
+    setActionError("");
+    isSaving.current = true;
+    setSaving(true);
     try {
-      editingRequest
-        ? await mockDataService.updateRequest(
-            editingRequest.ID || editingRequest.id,
-            payload,
-          )
-        : await mockDataService.createRequest(payload);
-      refreshData();
+      // Validate before converting to ISO or performing a network request.
+      const payload = buildRequestPayload(requestFormData);
+      if (editingRequest) {
+        await mockDataService.updateRequest(editingRequest.ID ?? editingRequest.id, payload);
+      } else {
+        await mockDataService.createRequest(payload);
+      }
       setRequestDialogOpen(false);
+      await refreshData();
     } catch (err) {
       console.error("Failed to save request:", err);
+      setActionError(err.message || "Unable to save the request.");
+    } finally {
+      isSaving.current = false;
+      setSaving(false);
     }
   };
 
+  /**
+   * Deletes a patient request after confirmation, then reloads the dashboard data.
+   * @param {string|number} id - Patient request identifier.
+   * @returns {Promise<void>}
+   */
   const handleDeleteRequest = async (id) => {
-    if (!window.confirm("Are you sure you want to delete this request?"))
+    if (isSaving.current || !window.confirm("Are you sure you want to delete this request?")) return;
+    setActionError("");
+    if (id == null || id === "") {
+      setActionError("This request has no valid record ID.");
       return;
+    }
+    isSaving.current = true;
+    setSaving(true);
     try {
       await mockDataService.deleteRequest(id);
-      refreshData();
+      await refreshData();
     } catch (err) {
       console.error("Failed to delete request:", err);
+      setActionError("Unable to delete the request.");
+    } finally {
+      isSaving.current = false;
+      setSaving(false);
     }
   };
 
-  const sortedRequests = useMemo(() => {
-    return [...requests].sort((a, b) => {
-      const dateA = new Date(a.shift_date).getTime() || 0;
-      const dateB = new Date(b.shift_date).getTime() || 0;
-      return requestSortAsc ? dateA - dateB : dateB - dateA;
-    });
-  }, [requests, requestSortAsc]);
-
-  const sortedShifts = useMemo(() => {
-    return [...shifts].sort((a, b) => {
-      const dateA = new Date(a.start_date_time).getTime() || 0;
-      const dateB = new Date(b.start_date_time).getTime() || 0;
-      return shiftSortAsc ? dateA - dateB : dateB - dateA;
-    });
-  }, [shifts, shiftSortAsc]);
-
-  const normalizeRequestStatus = (status) =>
-    String(status || "").trim().toUpperCase();
-
-  const completedRequests = useMemo(
-    () =>
-      sortedRequests.filter(
-        (r) => normalizeRequestStatus(r.status) === "COMPLETED",
-      ),
+  // Derive sorted and grouped views without mutating or duplicating source state.
+  const sortedRequests = useMemo(
+    () => sortByDate(requests, "shift_date", requestSortAsc),
+    [requests, requestSortAsc],
+  );
+  const sortedShifts = useMemo(
+    () => sortByDate(shifts, "start_date_time", shiftSortAsc),
+    [shifts, shiftSortAsc],
+  );
+  const { activeRequests, completedRequests, cancelledRequests } = useMemo(
+    () => groupRequests(sortedRequests),
     [sortedRequests],
   );
 
-  const cancelledRequests = useMemo(
-    () =>
-      sortedRequests.filter((r) => {
-        const status = normalizeRequestStatus(r.status);
-        return status === "CANCELLED" || status === "CANCELED";
-      }),
-    [sortedRequests],
-  );
-
-  const activeRequests = useMemo(
-    () =>
-      sortedRequests.filter((r) => {
-        const status = normalizeRequestStatus(r.status);
-        return status !== "COMPLETED" && status !== "CANCELLED" && status !== "CANCELED";
-      }),
-    [sortedRequests],
-  );
+  // Index records once so rendering each shift does not scan both lists again.
+  const nursesById = useMemo(() => indexById(nurses), [nurses]);
+  const requestsById = useMemo(() => indexById(requests), [requests]);
 
   const toggleRequestSort = () => setRequestSortAsc((prev) => !prev);
   const toggleShiftSort = () => setShiftSortAsc((prev) => !prev);
   // ── Helpers ───────────────────────────────────────────────────────────────
+  /**
+   * Resolves a nurse identifier to a display name, using fallback labels when necessary.
+   * @param {string|number} id - Nurse identifier referenced by a shift.
+   * @returns {string} Name or fallback label for the table.
+   */
   const getNurseName = (id) => {
-    const nurse = nurses.find(
-      (n) => String(n.ID ?? n.id ?? "") === String(id ?? ""),
-    );
+    const nurse = id == null || id === "" ? null : nursesById.get(String(id));
     if (!nurse) return "Unassigned nurse";
 
     return (
@@ -345,40 +362,14 @@ export default function AdminDashboard() {
       "Unnamed nurse"
     );
   };
+  /**
+   * Builds a patient display name, falling back to the patient identifier.
+   * @param {Object} req - Patient request containing identity fields.
+   * @returns {string} Patient name or identifier-based label.
+   */
   const getPatientName = (req) =>
     `${req.patient_first_name || ""} ${req.patient_last_name || ""}`.trim() ||
     `Patient #${req.patient_id}`;
-
-  // Avatar with initials
-  const InitialsAvatar = ({ name, bgColor }) => (
-    <Avatar
-      sx={{
-        bgcolor: bgColor,
-        width: 32,
-        height: 32,
-        fontSize: "0.75rem",
-        fontWeight: 700,
-      }}
-    >
-      {name?.charAt(0)?.toUpperCase() || "?"}
-    </Avatar>
-  );
-
-  // Shared empty/loading states
-  const LoadingRow = ({ cols }) => (
-    <TableRow>
-      <TableCell colSpan={cols} align="center" sx={{ py: 4 }}>
-        <CircularProgress size={28} sx={{ color: BLUE_MAIN }} />
-      </TableCell>
-    </TableRow>
-  );
-  const EmptyRow = ({ cols, msg }) => (
-    <TableRow>
-      <TableCell colSpan={cols} align="center" sx={{ py: 3 }}>
-        <Typography color="text.secondary">{msg}</Typography>
-      </TableCell>
-    </TableRow>
-  );
 
   if (!user) return null;
 
@@ -473,590 +464,78 @@ export default function AdminDashboard() {
       </AppBar>
 
       {/* ── Main Content ── */}
+      {loadError && <Alert severity="error" sx={{ mx: 2, mt: 2 }}
+        action={<Button color="inherit" onClick={refreshData}>Retry</Button>}>
+        {loadError}
+      </Alert>}
+      {actionError && !nurseDialogOpen && !requestDialogOpen &&
+        <Alert severity="error" sx={{ mx: 2, mt: 2 }}
+          onClose={() => setActionError("")}>{actionError}</Alert>}
+
       <Container maxWidth="lg" sx={{ mt: 6, mb: 4 }}>
         {/* ── Nurses Tab ── */}
         {tabValue === 0 && (
-          <Box>
-            <Box
-              sx={{
-                mb: 4,
-                display: "flex",
-                justifyContent: "space-between",
-                alignItems: "flex-end",
-              }}
-            >
-              <Box>
-                <Typography
-                  variant="h4"
-                  color="text.primary"
-                  fontWeight={700}
-                  gutterBottom
-                >
-                  Nurse Management
-                </Typography>
-                <Typography variant="subtitle1" color="text.secondary">
-                  Add, edit, and manage nurses on the platform.
-                </Typography>
-              </Box>
-              <Button
-                variant="contained"
-                startIcon={<Add />}
-                onClick={() => handleOpenNurseDialog()}
-                sx={{
-                  mb: 0.5,
-                  bgcolor: BLUE_MAIN,
-                  "&:hover": { bgcolor: BLUE_DARK },
-                }}
-              >
-                Add Nurse
-              </Button>
-            </Box>
-
-            <Card sx={{ borderRadius: 3, overflow: "hidden" }}>
-              <CardContent sx={{ p: 0 }}>
-                <TableContainer component={Paper} elevation={0}>
-                  <Table sx={{ minWidth: 650 }}>
-                    <TableHead sx={{ bgcolor: BLUE_LIGHT }}>
-                      <TableRow>
-                        <TableCell sx={{ fontWeight: 600, color: BLUE_DARK }}>
-                          Name
-                        </TableCell>
-                        <TableCell sx={{ fontWeight: 600, color: BLUE_DARK }}>
-                          Skills
-                        </TableCell>
-                        <TableCell sx={{ fontWeight: 600, color: BLUE_DARK }}>
-                          Status
-                        </TableCell>
-                        <TableCell
-                          sx={{ fontWeight: 600, color: BLUE_DARK }}
-                          align="right"
-                        >
-                          Actions
-                        </TableCell>
-                      </TableRow>
-                    </TableHead>
-                    <TableBody>
-                      {loading ? (
-                        <LoadingRow cols={4} />
-                      ) : nurses.length === 0 ? (
-                        <EmptyRow cols={4} msg="No nurses found." />
-                      ) : (
-                        nurses.map((n) => (
-                          <TableRow key={n.id || n.ID} hover>
-                            <TableCell>
-                              <Box
-                                sx={{
-                                  display: "flex",
-                                  alignItems: "center",
-                                  gap: 2,
-                                }}
-                              >
-                                <InitialsAvatar
-                                  name={n.name}
-                                  bgColor={BLUE_AVATAR}
-                                />
-                                <Typography
-                                  variant="subtitle2"
-                                  fontWeight={600}
-                                >
-                                  {n.name}
-                                </Typography>
-                              </Box>
-                            </TableCell>
-                            <TableCell>
-                              {Array.isArray(n.skills)
-                                ? n.skills.join(", ")
-                                : n.specialty || "No skills listed"}
-                            </TableCell>
-                            <TableCell>
-                              <Chip
-                                label={n.available ? "Available" : "On Shift"}
-                                color={n.available ? "success" : "default"}
-                                size="small"
-                              />
-                            </TableCell>
-                            <TableCell align="right">
-                              <Tooltip title="Edit">
-                                <IconButton
-                                  onClick={() => handleOpenNurseDialog(n)}
-                                  size="small"
-                                  sx={{ color: BLUE_MAIN }}
-                                >
-                                  <Edit fontSize="small" />
-                                </IconButton>
-                              </Tooltip>
-                              <Tooltip title="Delete">
-                                <IconButton
-                                  onClick={() =>
-                                    handleDeleteNurse(n.id || n.ID)
-                                  }
-                                  color="error"
-                                  size="small"
-                                >
-                                  <Delete fontSize="small" />
-                                </IconButton>
-                              </Tooltip>
-                            </TableCell>
-                          </TableRow>
-                        ))
-                      )}
-                    </TableBody>
-                  </Table>
-                </TableContainer>
-              </CardContent>
-            </Card>
-          </Box>
+          <NursesTab
+            nurses={nurses}
+            loading={loading}
+            handleOpenNurseDialog={handleOpenNurseDialog}
+            handleDeleteNurse={handleDeleteNurse}
+          />
         )}
 
         {/* ── Active Requests Tab ── */}
         {tabValue === 1 && (
-          <Box>
-            <Box
-              sx={{
-                mb: 4,
-                display: "flex",
-                justifyContent: "space-between",
-                alignItems: "flex-end",
-              }}
-            >
-              <Box>
-                <Typography
-                  variant="h4"
-                  color="text.primary"
-                  fontWeight={700}
-                  gutterBottom
-                >
-                  Active Clinic Requests
-                </Typography>
-                <Typography variant="subtitle1" color="text.secondary">
-                  Review and manage open and in-progress nursing requests.
-                </Typography>
-              </Box>
-              <Button
-                variant="contained"
-                startIcon={<Add />}
-                onClick={() => handleOpenRequestDialog()}
-                sx={{
-                  mb: 0.5,
-                  bgcolor: BLUE_MAIN,
-                  "&:hover": { bgcolor: BLUE_DARK },
-                }}
-              >
-                Create Request
-              </Button>
-            </Box>
-
-            <Card sx={{ borderRadius: 3, overflow: "hidden" }}>
-              <CardContent sx={{ p: 0 }}>
-                <TableContainer component={Paper} elevation={0}>
-                  <Table sx={{ minWidth: 650 }}>
-                    <TableHead sx={{ bgcolor: BLUE_LIGHT }}>
-                      <TableRow>
-                        {[
-                          "ID",
-                          "Patient",
-                          "Requirements",
-                          "Date & Time",
-                          "Duration",
-                          "Status",
-                          "Actions",
-                        ].map((h, i) => (
-                          <TableCell
-                            key={h}
-                            sx={{
-                              fontWeight: 600,
-                              color: BLUE_DARK,
-                              cursor:
-                                h === "Date & Time" ? "pointer" : "default",
-                            }}
-                            align={i === 6 ? "right" : "left"}
-                            onClick={
-                              h === "Date & Time"
-                                ? toggleRequestSort
-                                : undefined
-                            }
-                          >
-                            {h}{" "}
-                            {h === "Date & Time"
-                              ? requestSortAsc
-                                ? "▲"
-                                : "▼"
-                              : ""}
-                          </TableCell>
-                        ))}
-                      </TableRow>
-                    </TableHead>
-                    <TableBody>
-                      {loading ? (
-                        <LoadingRow cols={7} />
-                      ) : activeRequests.length === 0 ? (
-                        <EmptyRow cols={7} msg="No active requests found." />
-                      ) : (
-                        activeRequests.map((r) => (
-                          <TableRow key={r.ID || r.id} hover>
-                            <TableCell>
-                              <Typography
-                                variant="body2"
-                                color="text.secondary"
-                              >
-                                #{r.ID || r.id}
-                              </Typography>
-                            </TableCell>
-                            <TableCell>
-                              <Box
-                                sx={{
-                                  display: "flex",
-                                  alignItems: "center",
-                                  gap: 2,
-                                }}
-                              >
-                                <InitialsAvatar
-                                  name={r.patient_first_name}
-                                  bgColor={TEAL_AVATAR}
-                                />
-                                <Typography
-                                  variant="subtitle2"
-                                  fontWeight={600}
-                                >
-                                  {getPatientName(r)}
-                                </Typography>
-                              </Box>
-                            </TableCell>
-                            <TableCell>
-                              {Array.isArray(r.required_skills)
-                                ? r.required_skills.join(", ")
-                                : r.required_skills}
-                            </TableCell>
-                            <TableCell>
-                              {new Date(r.shift_date).toLocaleString()}
-                            </TableCell>
-                            <TableCell>{r.duration}h</TableCell>
-                            <TableCell>
-                              <Chip
-                                label={r.status}
-                                color={
-                                  r.status === "COMPLETED"
-                                    ? "success"
-                                    : r.status === "PENDING"
-                                      ? "warning"
-                                      : "primary"
-                                }
-                                size="small"
-                              />
-                            </TableCell>
-                            <TableCell align="right">
-                              <Tooltip title="Edit">
-                                <IconButton
-                                  onClick={() => handleOpenRequestDialog(r)}
-                                  size="small"
-                                  sx={{ color: BLUE_MAIN }}
-                                >
-                                  <Edit fontSize="small" />
-                                </IconButton>
-                              </Tooltip>
-                              <Tooltip title="Delete">
-                                <IconButton
-                                  onClick={() =>
-                                    handleDeleteRequest(r.ID || r.id)
-                                  }
-                                  color="error"
-                                  size="small"
-                                >
-                                  <Delete fontSize="small" />
-                                </IconButton>
-                              </Tooltip>
-                            </TableCell>
-                          </TableRow>
-                        ))
-                      )}
-                    </TableBody>
-                  </Table>
-                </TableContainer>
-              </CardContent>
-            </Card>
-          </Box>
+          <ActiveRequestsTab
+            activeRequests={activeRequests}
+            loading={loading}
+            getPatientName={getPatientName}
+            handleOpenRequestDialog={handleOpenRequestDialog}
+            handleDeleteRequest={handleDeleteRequest}
+            requestSortAsc={requestSortAsc}
+            toggleRequestSort={toggleRequestSort}
+          />
         )}
 
         {/* ── Completed Requests Tab ── */}
         {tabValue === 3 && (
-          <Box>
-            <Box sx={{ mb: 4 }}>
-              <Typography
-                variant="h4"
-                color="text.primary"
-                fontWeight={700}
-                gutterBottom
-              >
-                Completed Requests
-              </Typography>
-              <Typography variant="subtitle1" color="text.secondary">
-                Historical view of completed nursing requests.
-              </Typography>
-            </Box>
-
-            <Card sx={{ borderRadius: 3, overflow: "hidden" }}>
-              <CardContent sx={{ p: 0 }}>
-                <TableContainer component={Paper} elevation={0}>
-                  <Table sx={{ minWidth: 650 }}>
-                    <TableHead sx={{ bgcolor: BLUE_LIGHT }}>
-                      <TableRow>
-                        {["ID", "Patient", "Requirements", "Date & Time", "Duration", "Status"].map(
-                          (h) => (
-                            <TableCell key={h} sx={{ fontWeight: 600, color: BLUE_DARK }}>
-                              {h}
-                            </TableCell>
-                          ),
-                        )}
-                      </TableRow>
-                    </TableHead>
-                    <TableBody>
-                      {loading ? (
-                        <LoadingRow cols={6} />
-                      ) : completedRequests.length === 0 ? (
-                        <EmptyRow cols={6} msg="No completed requests found." />
-                      ) : (
-                        completedRequests.map((r) => (
-                          <TableRow key={r.ID || r.id} hover>
-                            <TableCell>
-                              <Typography variant="body2" color="text.secondary">
-                                #{r.ID || r.id}
-                              </Typography>
-                            </TableCell>
-                            <TableCell>
-                              <Box sx={{ display: "flex", alignItems: "center", gap: 2 }}>
-                                <InitialsAvatar
-                                  name={r.patient_first_name}
-                                  bgColor={TEAL_AVATAR}
-                                />
-                                <Typography variant="subtitle2" fontWeight={600}>
-                                  {getPatientName(r)}
-                                </Typography>
-                              </Box>
-                            </TableCell>
-                            <TableCell>
-                              {Array.isArray(r.required_skills)
-                                ? r.required_skills.join(", ")
-                                : r.required_skills}
-                            </TableCell>
-                            <TableCell>{new Date(r.shift_date).toLocaleString()}</TableCell>
-                            <TableCell>{r.duration}h</TableCell>
-                            <TableCell>
-                              <Chip label={r.status} color="success" size="small" />
-                            </TableCell>
-                          </TableRow>
-                        ))
-                      )}
-                    </TableBody>
-                  </Table>
-                </TableContainer>
-              </CardContent>
-            </Card>
-          </Box>
+          <CompletedRequestsTab
+            completedRequests={completedRequests}
+            loading={loading}
+            getPatientName={getPatientName}
+          />
         )}
 
         {/* ── Cancelled Requests Tab ── */}
         {tabValue === 4 && (
-          <Box>
-            <Box sx={{ mb: 4 }}>
-              <Typography
-                variant="h4"
-                color="text.primary"
-                fontWeight={700}
-                gutterBottom
-              >
-                Cancelled Requests
-              </Typography>
-              <Typography variant="subtitle1" color="text.secondary">
-                Historical view of cancelled nursing requests.
-              </Typography>
-            </Box>
-
-            <Card sx={{ borderRadius: 3, overflow: "hidden" }}>
-              <CardContent sx={{ p: 0 }}>
-                <TableContainer component={Paper} elevation={0}>
-                  <Table sx={{ minWidth: 650 }}>
-                    <TableHead sx={{ bgcolor: BLUE_LIGHT }}>
-                      <TableRow>
-                        {[
-                          "ID",
-                          "Patient",
-                          "Requirements",
-                          "Date & Time",
-                          "Duration",
-                          "Status",
-                          "Reason",
-                        ].map(
-                          (h) => (
-                            <TableCell key={h} sx={{ fontWeight: 600, color: BLUE_DARK }}>
-                              {h}
-                            </TableCell>
-                          ),
-                        )}
-                      </TableRow>
-                    </TableHead>
-                    <TableBody>
-                      {loading ? (
-                        <LoadingRow cols={7} />
-                      ) : cancelledRequests.length === 0 ? (
-                        <EmptyRow cols={7} msg="No cancelled requests found." />
-                      ) : (
-                        cancelledRequests.map((r) => (
-                          <TableRow key={r.ID || r.id} hover>
-                            <TableCell>
-                              <Typography variant="body2" color="text.secondary">
-                                #{r.ID || r.id}
-                              </Typography>
-                            </TableCell>
-                            <TableCell>
-                              <Box sx={{ display: "flex", alignItems: "center", gap: 2 }}>
-                                <InitialsAvatar
-                                  name={r.patient_first_name}
-                                  bgColor={TEAL_AVATAR}
-                                />
-                                <Typography variant="subtitle2" fontWeight={600}>
-                                  {getPatientName(r)}
-                                </Typography>
-                              </Box>
-                            </TableCell>
-                            <TableCell>
-                              {Array.isArray(r.required_skills)
-                                ? r.required_skills.join(", ")
-                                : r.required_skills}
-                            </TableCell>
-                            <TableCell>{new Date(r.shift_date).toLocaleString()}</TableCell>
-                            <TableCell>{r.duration}h</TableCell>
-                            <TableCell>
-                              <Chip label={r.status} color="error" size="small" />
-                            </TableCell>
-                            <TableCell>Couldn&apos;t complete the request</TableCell>
-                          </TableRow>
-                        ))
-                      )}
-                    </TableBody>
-                  </Table>
-                </TableContainer>
-              </CardContent>
-            </Card>
-          </Box>
+          <CancelledRequestsTab
+            cancelledRequests={cancelledRequests}
+            loading={loading}
+            getPatientName={getPatientName}
+          />
         )}
 
         {/* ── Shifts Tab ── */}
         {tabValue === 2 && (
-          <Box>
-            <Box sx={{ mb: 4 }}>
-              <Typography
-                variant="h4"
-                color="text.primary"
-                fontWeight={700}
-                gutterBottom
-              >
-                Active & Upcoming Shifts
-              </Typography>
-              <Typography variant="subtitle1" color="text.secondary">
-                Overview of all scheduled and ongoing nurse shifts.
-              </Typography>
-              <Typography variant="caption" color="text.secondary">
-                Last updated:{" "}
-                {lastShiftsUpdated
-                  ? `${lastShiftsUpdated.toLocaleTimeString()} (${lastShiftsUpdatedLabel}) - next refresh in ${shiftsRefreshCountdown}s`
-                  : `Waiting for first refresh... (${lastShiftsUpdatedLabel}) - refresh in ${shiftsRefreshCountdown}s`}
-              </Typography>
-            </Box>
-
-            <Card sx={{ borderRadius: 3, overflow: "hidden" }}>
-              <CardContent sx={{ p: 0 }}>
-                <TableContainer component={Paper} elevation={0}>
-                  <Table sx={{ minWidth: 650 }}>
-                    <TableHead sx={{ bgcolor: BLUE_LIGHT }}>
-                      <TableRow>
-                        {["Nurse", "Patient", "Timing", "Duration"].map((h) => (
-                          <TableCell
-                            key={h}
-                            sx={{
-                              fontWeight: 600,
-                              color: BLUE_DARK,
-                              cursor: h === "Timing" ? "pointer" : "default",
-                            }}
-                            onClick={
-                              h === "Timing" ? toggleShiftSort : undefined
-                            }
-                          >
-                            {h}{" "}
-                            {h === "Timing" ? (shiftSortAsc ? "▲" : "▼") : ""}
-                          </TableCell>
-                        ))}
-                      </TableRow>
-                    </TableHead>
-                    <TableBody>
-                      {loading ? (
-                        <LoadingRow cols={4} />
-                      ) : shifts.length === 0 ? (
-                        <EmptyRow cols={4} msg="No shifts scheduled yet." />
-                      ) : (
-                        sortedShifts.map((s) => {
-                          const req = requests.find(
-                            (r) => (r.ID || r.id) === s.request_id,
-                          );
-                          const nurseName = getNurseName(s.nurse_id);
-                          return (
-                            <TableRow key={s.ID || s.id} hover>
-                              <TableCell>
-                                <Box
-                                  sx={{
-                                    display: "flex",
-                                    alignItems: "center",
-                                    gap: 2,
-                                  }}
-                                >
-                                  <InitialsAvatar
-                                    name={nurseName}
-                                    bgColor={BLUE_AVATAR}
-                                  />
-                                  <Typography
-                                    variant="subtitle2"
-                                    fontWeight={600}
-                                  >
-                                    {nurseName}
-                                  </Typography>
-                                </Box>
-                              </TableCell>
-                              <TableCell>
-                                {req
-                                  ? getPatientName(req)
-                                  : `Request #${s.request_id}`}
-                              </TableCell>
-                              <TableCell>
-                                <Typography variant="body2">
-                                  {new Date(s.start_date_time).toLocaleString()}
-                                </Typography>
-                                <Typography
-                                  variant="caption"
-                                  color="text.secondary"
-                                >
-                                  to{" "}
-                                  {new Date(
-                                    s.end_date_time,
-                                  ).toLocaleTimeString()}
-                                </Typography>
-                              </TableCell>
-                              <TableCell>{req ? req.duration : "?"}h</TableCell>
-                            </TableRow>
-                          );
-                        })
-                      )}
-                    </TableBody>
-                  </Table>
-                </TableContainer>
-              </CardContent>
-            </Card>
-          </Box>
+          <ScheduledShiftsTab
+            shifts={shifts}
+            sortedShifts={sortedShifts}
+            loading={loading}
+            getNurseName={getNurseName}
+            getPatientName={getPatientName}
+            requestsById={requestsById}
+            shiftSortAsc={shiftSortAsc}
+            toggleShiftSort={toggleShiftSort}
+            lastShiftsUpdated={lastShiftsUpdated}
+            lastShiftsUpdatedLabel={lastShiftsUpdatedLabel}
+            shiftsRefreshCountdown={shiftsRefreshCountdown}
+          />
         )}
       </Container>
 
       {/* ── Nurse Dialog ── */}
       <Dialog
         open={nurseDialogOpen}
-        onClose={() => setNurseDialogOpen(false)}
+        onClose={() => { if (!saving) setNurseDialogOpen(false); }}
         fullWidth
         maxWidth="sm"
       >
@@ -1064,6 +543,8 @@ export default function AdminDashboard() {
           {editingNurse ? "Edit Nurse" : "Add New Nurse"}
         </DialogTitle>
         <DialogContent dividers>
+          {actionError && <Alert severity="error" sx={{ mb: 2 }}>{actionError}</Alert>}
+
           <TextField
             fullWidth
             label="Full Name"
@@ -1084,10 +565,11 @@ export default function AdminDashboard() {
           />
         </DialogContent>
         <DialogActions>
-          <Button onClick={() => setNurseDialogOpen(false)}>Cancel</Button>
+          <Button disabled={saving} onClick={() => setNurseDialogOpen(false)}>Cancel</Button>
           <Button
             variant="contained"
             onClick={handleSaveNurse}
+            disabled={saving}
             sx={{ bgcolor: BLUE_MAIN, "&:hover": { bgcolor: BLUE_DARK } }}
           >
             Save
@@ -1098,7 +580,7 @@ export default function AdminDashboard() {
       {/* ── Request Dialog ── */}
       <Dialog
         open={requestDialogOpen}
-        onClose={() => setRequestDialogOpen(false)}
+        onClose={() => { if (!saving) setRequestDialogOpen(false); }}
         fullWidth
         maxWidth="sm"
       >
@@ -1106,6 +588,8 @@ export default function AdminDashboard() {
           {editingRequest ? "Edit Request" : "New Nursing Request"}
         </DialogTitle>
         <DialogContent dividers>
+          {actionError && <Alert severity="error" sx={{ mb: 2 }}>{actionError}</Alert>}
+
           <Grid container spacing={2} sx={{ mt: 1 }}>
             <Grid item xs={4}>
               <TextField
@@ -1192,13 +676,14 @@ export default function AdminDashboard() {
           </Grid>
         </DialogContent>
         <DialogActions>
-          <Button onClick={() => setRequestDialogOpen(false)}>Cancel</Button>
+          <Button disabled={saving} onClick={() => setRequestDialogOpen(false)}>Cancel</Button>
           <Button
             variant="contained"
             onClick={handleSaveRequest}
+            disabled={saving}
             sx={{ bgcolor: BLUE_MAIN, "&:hover": { bgcolor: BLUE_DARK } }}
           >
-            Create
+            {editingRequest ? "Save" : "Create"}
           </Button>
         </DialogActions>
       </Dialog>
@@ -1206,7 +691,7 @@ export default function AdminDashboard() {
       {/* Credentials Created Dialog */}
       <Dialog
         open={openCredentialsDialog}
-        onClose={() => setOpenCredentialsDialog(false)}
+        onClose={closeCredentialsDialog}
         fullWidth
         maxWidth="xs"
       >
@@ -1215,8 +700,8 @@ export default function AdminDashboard() {
         </DialogTitle>
         <DialogContent>
           <Typography variant="body1" sx={{ mb: 2 }}>
-            The nurse profile and login credentials have been generated. Please
-            securely share these default credentials with the nurse:
+            The nurse profile was created. For a newly provisioned account, share
+            the onboarding credentials securely. Existing accounts may already have a different password:
           </Typography>
           {createdCredentials && (
             <Box
@@ -1245,7 +730,7 @@ export default function AdminDashboard() {
         </DialogContent>
         <DialogActions sx={{ px: 3, pb: 2 }}>
           <Button
-            onClick={() => setOpenCredentialsDialog(false)}
+            onClick={closeCredentialsDialog}
             variant="contained"
             sx={{ bgcolor: "#0288d1", "&:hover": { bgcolor: "#01579b" } }}
           >

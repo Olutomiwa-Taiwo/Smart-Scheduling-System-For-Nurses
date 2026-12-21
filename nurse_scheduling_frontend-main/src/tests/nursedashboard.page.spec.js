@@ -75,7 +75,7 @@ describe("NurseDashboard page", () => {
     expect(screen.getByText("ICU")).toBeTruthy();
   });
 
-  test("shows empty state when data fetch fails", async () => {
+  test("shows an error rather than an empty state when data fetch fails", async () => {
     getCurrentUser.mockReturnValue({
       role: "nurse",
       name: "Jane Doe",
@@ -85,7 +85,7 @@ describe("NurseDashboard page", () => {
 
     render(<NurseDashboard />);
 
-    expect(await screen.findByText("No patients assigned currently.")).toBeTruthy();
+    expect(await screen.findByText("Unable to load your assigned patients. Please try again later.")).toBeTruthy();
   });
 
   test("logout confirm calls auth logout and navigates home", async () => {
@@ -193,7 +193,7 @@ describe("NurseDashboard page", () => {
     });
     fireEvent.click(screen.getByRole("button", { name: "Update Password" }));
 
-    expect(await screen.findByText("Please choose a password different from nursepass.")).toBeTruthy();
+    expect(await screen.findByText("Please choose a password different from the onboarding password.")).toBeTruthy();
   });
 
   test("force-password update failure shows fallback error", async () => {
